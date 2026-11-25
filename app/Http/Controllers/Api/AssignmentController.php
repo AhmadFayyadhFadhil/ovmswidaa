@@ -38,7 +38,7 @@ class AssignmentController extends Controller
     public function index(Request $request): JsonResponse
     {
         $user    = Auth::user();
-        $perPage = $request->query('per_page', 15);
+        $perPage = min((int) $request->query('per_page', 15), 1000);
         $status  = $request->query('status');
 
         $query = Assignment::with(['request.user', 'request.passengers.department', 'request.driver', 'request.vehicle', 'request.operationalTrip.vehicle', 'request.operationalTrip.driver', 'request.operationalTrips.driver', 'request.operationalTrips.vehicle', 'request.assignments.driver', 'request.assignments.vehicle', 'request.approvals.approver', 'request.itineraries.driver', 'request.itineraries.vehicle', 'driver', 'vehicle', 'assignedBy']);
@@ -69,7 +69,7 @@ class AssignmentController extends Controller
         ], 200);
     }
 
-    public function store(Request $request, AssignDriverAction $action): JsonResponse
+    public function poolStore(Request $request, AssignDriverAction $action): JsonResponse
     {
         try {
             $user = Auth::user();
@@ -78,7 +78,72 @@ class AssignmentController extends Controller
             }
 
             $validator = \Illuminate\Support\Facades\Validator::make($request->all(), [
-                'request_id'         => 'required|exists:requests,id',
+                'request_ids'        => 'required|array|min:2',
+                'request_ids.*'      => 'exists:requests,id',
+                'driver_id'          => 'required|exists:users,id',
+                'vehicle_id'         => 'required|exists:vehicles,id',
+                'trip_mode'          => 'nullable|string|in:standby,split_drop_pickup',
+                'return_driver_id'   => 'nullable|exists:users,id',
+                'return_vehicle_id'  => 'nullable|exists:vehicles,id',
+                'return_departure_time' => 'nullable|string',
+                'return_notes'       => 'nullable|string|max:1000',
+                'notes'              => 'nullable|string|max:1000',
+                'start_time'         => 'nullable|string',
+                'end_time'           => 'nullable|string',
+                'estimated_duration' => 'nullable|integer|min:1',
+            ]);
+
+            if ($validator->fails()) {
+                return response()->json([
+                    'status'  => 'error',
+                    'message' => $validator->errors()->first(),
+                    'errors'  => $validator->errors()
+                ], 422);
+            }
+
+            $validated = $validator->validated();
+            $updatedRequests = $action->poolRequests(
+                $validated['request_ids'],
+                (int)$validated['driver_id'],
+                (int)$validated['vehicle_id'],
+                $validated
+            );
+
+            return response()->json([
+                'status'  => 'success',
+                'message' => 'Perjalanan gabungan (' . count($updatedRequests) . ' permohonan) berhasil dialokasikan.',
+                'data'    => \App\Http\Resources\RequestResource::collection(collect($updatedRequests)),
+            ], 200);
+        } catch (\Illuminate\Validation\ValidationException $ve) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => collect($ve->errors())->flatten()->first() ?: 'Terjadi kesalahan validasi',
+                'errors'  => $ve->errors(),
+            ], 422);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Gagal mengalokasikan perjalanan gabungan: ' . $e->getMessage()
+            ], 500);
+        }
+    }
+
+    public function store(Request $request, AssignDriverAction $action): JsonResponse
+    {
+        try {
+            if ($request->has('request_ids') && is_array($request->input('request_ids')) && count($request->input('request_ids')) > 1) {
+                return $this->poolStore($request, $action);
+            }
+
+            $user = Auth::user();
+            if (!$user || (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Approver', 'approver', 'HRD', 'hrd', 'head', 'Driver Coordinator', 'driver coordinator', 'coordinator']) && !$user->isHrGaHead())) {
+                return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
+            }
+
+            $validator = \Illuminate\Support\Facades\Validator::make($request->all(), [
+                'request_id'         => 'required_without:request_ids|nullable|exists:requests,id',
+                'request_ids'        => 'nullable|array',
+                'request_ids.*'      => 'exists:requests,id',
                 'is_external'        => 'nullable|boolean',
                 'third_party_cost'   => 'nullable|numeric|min:0',
                 'start_time'         => 'nullable|string',
@@ -92,6 +157,12 @@ class AssignmentController extends Controller
                 'vehicle_ids'        => 'nullable|array',
                 'vehicle_ids.*'      => 'exists:vehicles,id|distinct',
                 'notes'              => 'nullable|string|max:1000',
+                'trip_mode'          => 'nullable|string|in:standby,split_drop_pickup',
+                'return_driver_id'   => 'nullable|exists:users,id',
+                'return_vehicle_id'  => 'nullable|exists:vehicles,id',
+                'return_departure_time' => 'nullable|string',
+                'return_notes'       => 'nullable|string|max:1000',
+                'departure_duration' => 'nullable|integer|min:1',
             ]);
 
             if ($validator->fails()) {
@@ -385,30 +456,57 @@ class AssignmentController extends Controller
 
     public function cancel(Assignment $assignment): JsonResponse
     {
-        if (!$this->hasRoleDirect(Auth::user(), ['Admin', 'admin']) && !Auth::user()->isHrGaHead() && !$this->hasRoleDirect(Auth::user(), ['GA', 'ga'])) {
+        $user = Auth::user();
+        if (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Driver Coordinator', 'driver coordinator', 'coordinator']) && !$user->isHrGaHead()) {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
         }
 
-        if ($assignment->status !== 'pending_driver') {
-            return response()->json(['status' => 'error', 'message' => 'Tidak dapat membatalkan assignment yang sudah diproses'], 422);
+        if (in_array($assignment->status, ['completed', 'rejected', 'cancelled'], true)) {
+            return response()->json(['status' => 'error', 'message' => 'Tidak dapat membatalkan assignment yang sudah selesai atau dibatalkan'], 422);
         }
 
-        // Kembalikan status request ke state sebelumnya (submitted)
-        $revertStatus = \App\Enums\RequestStatus::SUBMITTED;
+        $vReq = $assignment->request;
 
-        $assignment->request()->update([
-            'status'      => $revertStatus,
-            'driver_id'   => null,
-            'vehicle_id'  => null,
-            'assigned_by' => null,
-            'assigned_at' => null,
-            'driver_response_status' => null,
-            'qr_code_token' => null,
-        ]);
+        // Reset driver availability status
+        if ($assignment->driver) {
+            try {
+                $assignment->driver->update(['availability_status' => 'available']);
+            } catch (\Throwable $ex) {}
+        }
 
-        $assignment->delete();
+        if ($vReq) {
+            // Check approvals to revert to the proper approved state
+            $hasHrdGaApproval = $vReq->approvals()->whereIn('role', ['hrd', 'ga', 'hr_ga_head', 'ga_coordinator', 'ga_team'])->where('status', 'approved')->exists();
+            $revertStatus = $hasHrdGaApproval ? \App\Enums\RequestStatus::APPROVED_HRD_GA : \App\Enums\RequestStatus::APPROVED_DEPARTMENT;
 
-        return response()->json(['status' => 'success', 'message' => 'Assignment berhasil dibatalkan'], 200);
+            // Delete operational trips
+            \App\Models\OperationalTrip::where('request_id', $vReq->id)->delete();
+
+            $vReq->update([
+                'status'                 => $revertStatus,
+                'driver_id'              => null,
+                'vehicle_id'             => null,
+                'assigned_by'            => null,
+                'assigned_at'            => null,
+                'return_driver_id'       => null,
+                'return_vehicle_id'      => null,
+                'return_departure_time'  => null,
+                'return_notes'           => null,
+                'is_pooled'              => false,
+                'pool_group_id'          => null,
+                'master_pool_qr'         => null,
+                'chained_from_request_id'=> null,
+                'driver_response_status' => null,
+                'qr_code_token'          => null,
+            ]);
+
+            // Delete all assignments associated with this request
+            \App\Models\Assignment::where('request_id', $vReq->id)->delete();
+        } else {
+            $assignment->delete();
+        }
+
+        return response()->json(['status' => 'success', 'message' => 'Penugasan driver berhasil dibatalkan'], 200);
     }
 
     public function storeDailyAssignments(Request $request, VehicleRequest $vehicleRequest): JsonResponse
@@ -434,16 +532,57 @@ class AssignmentController extends Controller
 
         try {
             \Illuminate\Support\Facades\DB::transaction(function () use ($vehicleRequest, $validated, $user) {
+                // Pessimistic Locking: Lock vehicles and drivers involved in this daily assignment
+                $vIds = array_filter(array_unique(array_map(fn($a) => $a['vehicle_id'] ?? null, $validated['daily_assignments'])));
+                if (!empty($vIds)) {
+                    \App\Models\Vehicle::whereIn('id', $vIds)->lockForUpdate()->get();
+                }
+                $dIds = array_filter(array_unique(array_map(fn($a) => $a['driver_id'] ?? null, $validated['daily_assignments'])));
+                if (!empty($dIds)) {
+                    \App\Models\User::whereIn('id', $dIds)->lockForUpdate()->get();
+                }
+
+                $isDirectScheduled = $this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga']) || $user->isHrGaHead();
+                $isUrgent = in_array(strtoupper($vehicleRequest->priority instanceof \BackedEnum ? $vehicleRequest->priority->value : (string)($vehicleRequest->priority ?? '')), ['URGENT', 'CRITICAL']);
+                $isCoordinatorOnly = !$isDirectScheduled && $this->hasRoleDirect($user, ['Driver Coordinator', 'driver coordinator', 'coordinator']);
+
+                $isAlreadyOnGoing = ($vehicleRequest->status === \App\Enums\RequestStatus::ON_GOING)
+                    || $vehicleRequest->itineraries()->where('status', 'on_going')->exists()
+                    || !empty($vehicleRequest->security_checked_out_at);
+
+                if ($isAlreadyOnGoing) {
+                    $targetRequestStatus = \App\Enums\RequestStatus::ON_GOING;
+                } elseif ($isCoordinatorOnly && !$isUrgent) {
+                    $targetRequestStatus = \App\Enums\RequestStatus::ASSIGNED_BY_GA;
+                } else {
+                    $targetRequestStatus = \App\Enums\RequestStatus::DRIVER_ASSIGNED;
+                }
+
+                $activeDriverIds = [];
+
                 foreach ($validated['daily_assignments'] as $asg) {
                     $itinerary = \App\Models\RequestItinerary::where('request_id', $vehicleRequest->id)
                         ->where('id', $asg['itinerary_id'])
                         ->firstOrFail();
+
+                    // Completed Day Protection: Do not overwrite driver/vehicle or status if already completed
+                    $isFinishedDay = ($itinerary->status === 'completed') ||
+                        ($itinerary->morning_status === 'completed' && ($itinerary->afternoon_status === 'completed' || empty($itinerary->afternoon_destination)));
+
+                    if ($isFinishedDay) {
+                        if ($itinerary->driver_id) {
+                            $activeDriverIds[] = (int) $itinerary->driver_id;
+                        }
+                        continue;
+                    }
 
                     $isExternal = !empty($asg['is_external']);
                     $driverId = $asg['driver_id'] ?? null;
                     $vehicleId = $asg['vehicle_id'] ?? null;
 
                     if (!$isExternal && $driverId) {
+                        $activeDriverIds[] = (int) $driverId;
+
                         // Check driver SIM expiry
                         $driver = \App\Models\User::find($driverId);
                         $driverName = $driver ? $driver->name : 'Driver';
@@ -465,7 +604,6 @@ class AssignmentController extends Controller
                         }
 
                         // Check driver conflict on this itinerary's date
-
                         $conflictingDriverItinerary = \App\Models\RequestItinerary::where('driver_id', $driverId)
                             ->where('request_id', '!=', $vehicleRequest->id)
                             ->where('date', $itDateStr)
@@ -534,6 +672,8 @@ class AssignmentController extends Controller
                         }
                     }
 
+                    $itStatus = ($itinerary->status === 'on_going' || $itinerary->morning_status === 'on_going') ? 'on_going' : 'assigned';
+
                     $updateItData = [
                         'driver_id' => $isExternal ? null : $driverId,
                         'vehicle_id' => $isExternal ? null : $vehicleId,
@@ -542,7 +682,7 @@ class AssignmentController extends Controller
                         'external_license_plate' => $isExternal ? ($asg['external_license_plate'] ?? null) : null,
                         'external_fleet_info' => $isExternal ? ($asg['external_fleet_info'] ?? null) : null,
                         'third_party_cost' => $isExternal ? ($asg['third_party_cost'] ?? 0) : 0,
-                        'status' => 'assigned',
+                        'status' => $itStatus,
                     ];
 
                     if (!empty($asg['morning_time'])) {
@@ -571,6 +711,14 @@ class AssignmentController extends Controller
                     }
                 }
 
+                // Cancel any obsolete driver assignments no longer part of this request
+                $activeDriverIds = array_unique(array_filter($activeDriverIds));
+                if (!empty($activeDriverIds)) {
+                    \App\Models\Assignment::where('request_id', $vehicleRequest->id)
+                        ->whereNotIn('driver_id', $activeDriverIds)
+                        ->update(['status' => 'cancelled']);
+                }
+
                 $firstInternalDriver = null;
                 $firstInternalVehicle = null;
                 foreach ($validated['daily_assignments'] as $asg) {
@@ -584,14 +732,17 @@ class AssignmentController extends Controller
                     ? $vehicleRequest->qr_code_token
                     : ('REQ-' . time() . '-' . bin2hex(random_bytes(4)));
 
-                $vehicleRequest->update([
-                    'status' => \App\Enums\RequestStatus::DRIVER_ASSIGNED,
+                $updatePayload = [
+                    'status'        => $targetRequestStatus,
                     'qr_code_token' => $qrToken,
-                    'assigned_by' => $user->id,
-                    'assigned_at' => now(),
-                    'driver_id' => $firstInternalDriver ?? $vehicleRequest->driver_id,
-                    'vehicle_id' => $firstInternalVehicle ?? $vehicleRequest->vehicle_id,
-                ]);
+                    'assigned_by'   => $user->id,
+                    'assigned_at'   => now(),
+                    'driver_id'     => $firstInternalDriver ?? $vehicleRequest->driver_id,
+                    'vehicle_id'    => $firstInternalVehicle ?? $vehicleRequest->vehicle_id,
+                ];
+
+                $vehicleRequest->update($updatePayload);
+                $vehicleRequest->syncStatus();
             });
 
             return response()->json([

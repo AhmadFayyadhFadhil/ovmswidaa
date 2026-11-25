@@ -12,6 +12,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Auth;
 use App\Actions\Requests\CreateRequestAction;
 use App\Actions\Approvals\ApproveRequestAction;
+use App\Actions\Assignments\AssignDriverAction;
 use App\Enums\RequestStatus;
 
 class RequestController extends Controller
@@ -22,7 +23,7 @@ class RequestController extends Controller
         \App\Services\RequestExpirationService::checkAndCancelExpired();
 
         $user    = Auth::user();
-        $perPage = min((int) $request->query('per_page', 15), 100);
+        $perPage = min((int) $request->query('per_page', 15), 1000);
         $status  = $request->query('status');
         $search  = $request->query('search');
 
@@ -49,6 +50,8 @@ class RequestController extends Controller
             'passengers.user',
             'driver',
             'vehicle',
+            'returnDriver',
+            'returnVehicle',
             'itineraries.driver',
             'itineraries.vehicle',
         ]);
@@ -68,6 +71,10 @@ class RequestController extends Controller
                     $q->whereIn('department_id', $deptIds)
                       ->orWhereHas('user', function ($u) use ($deptIds) {
                           $u->whereIn('department_id', $deptIds);
+                      })
+                      ->orWhereHas('department', function ($dQuery) {
+                          $dQuery->where('name', 'like', '%Outsource%')
+                                 ->orWhere('name', 'like', '%Tamu%');
                       })
                       ->orWhere(function ($q) {
                           $q->whereIn('status', [
@@ -103,10 +110,14 @@ class RequestController extends Controller
                 $query->where(function ($q) use ($user) {
                     $q->where('user_id', $user->id)
                       ->orWhere('driver_id', $user->id)
+                      ->orWhere('return_driver_id', $user->id)
                       ->orWhereHas('assignments', function ($sub) use ($user) {
                           $sub->where('driver_id', $user->id);
                       })
                       ->orWhereHas('operationalTrip', function ($sub) use ($user) {
+                          $sub->where('driver_id', $user->id);
+                      })
+                      ->orWhereHas('operationalTrips', function ($sub) use ($user) {
                           $sub->where('driver_id', $user->id);
                       })
                       ->orWhereHas('itineraries', function ($sub) use ($user) {
@@ -246,6 +257,7 @@ class RequestController extends Controller
             !$user->hasRoleDirect(['Driver Coordinator', 'driver coordinator']) &&
             !$user->hasRoleDirect('Security') && 
             $vehicleRequest->driver_id !== $user->id && 
+            $vehicleRequest->return_driver_id !== $user->id && 
             $vehicleRequest->operationalTrip?->driver_id !== $user->id &&
             !$vehicleRequest->assignments()->where('driver_id', $user->id)->exists() &&
             !$vehicleRequest->itineraries()->where('driver_id', $user->id)->exists() &&
@@ -265,6 +277,8 @@ class RequestController extends Controller
             'passengers.department',
             'driver',
             'vehicle',
+            'returnDriver',
+            'returnVehicle',
             'itineraries.driver',
             'itineraries.vehicle',
         ]);
@@ -468,30 +482,60 @@ class RequestController extends Controller
         }
 
         $request->validate([
-            'role'             => 'nullable|in:dept_head,hrd_head',
+            'role'             => 'nullable|string|in:dept_head,hrd_head,admin,coordinator,ga_final',
+            'stage'            => 'nullable|string|in:dept_head,coordinator,hrd_head,ga_final,all',
             'notes'            => 'nullable|string',
             'approved_by_name' => 'nullable|string|max:255',
+            'driver_id'        => 'nullable|integer',
+            'vehicle_id'       => 'nullable|integer',
         ]);
 
         $statusStr = $vehicleRequest->status instanceof RequestStatus ? $vehicleRequest->status->value : (string) $vehicleRequest->status;
-        $role = $request->input('role') ?? match($statusStr) {
-            RequestStatus::SUBMITTED->value           => 'dept_head',
-            RequestStatus::APPROVED_DEPARTMENT->value => 'hrd_head',
-            RequestStatus::ASSIGNED_BY_GA->value      => 'hrd_head',
-            default => null,
-        };
+        $user = Auth::user();
+        $isAdmin = $user && $user->hasRoleDirect('Admin');
+
+        $stage = $request->input('stage');
+        $role = $request->input('role');
+
+        if (!$role) {
+            if ($stage === 'dept_head') {
+                $role = 'dept_head';
+            } elseif ($stage === 'hrd_head' || $stage === 'ga_final') {
+                $role = 'hrd_head';
+            } else {
+                $role = match($statusStr) {
+                    RequestStatus::SUBMITTED->value           => 'dept_head',
+                    RequestStatus::APPROVED_DEPARTMENT->value => ($isAdmin && !$request->filled('driver_id') && !$vehicleRequest->driver_id ? 'dept_head' : 'hrd_head'),
+                    RequestStatus::ASSIGNED_BY_GA->value      => 'hrd_head',
+                    default => null,
+                };
+            }
+        }
+
+        if (!$role && $isAdmin) {
+            $role = 'admin';
+        }
 
         if (!$role) {
             return response()->json(['status' => 'error', 'message' => 'Request tidak dapat disetujui pada status ini'], 422);
         }
 
         try {
+            $options = [];
+            if ($request->filled('driver_id')) {
+                $options['driver_id'] = (int) $request->input('driver_id');
+            }
+            if ($request->filled('vehicle_id')) {
+                $options['vehicle_id'] = (int) $request->input('vehicle_id');
+            }
+
             $updatedRequest = $action->execute(
                 $vehicleRequest,
                 $role,
                 'approved',
                 $request->input('notes'),
-                $request->input('approved_by_name')
+                $request->input('approved_by_name'),
+                $options
             );
             
             return response()->json([
@@ -523,6 +567,7 @@ class RequestController extends Controller
         $role = $request->input('role') ?? match($statusStr) {
             RequestStatus::SUBMITTED->value           => 'dept_head',
             RequestStatus::APPROVED_DEPARTMENT->value => 'hrd_head',
+            RequestStatus::ASSIGNED_BY_GA->value      => 'hrd_head',
             default => null,
         };
 
@@ -549,6 +594,7 @@ class RequestController extends Controller
 
         // Check authorization:
         $isAssigned = $vehicleRequest->driver_id === $user->id ||
+            $vehicleRequest->return_driver_id === $user->id ||
             $vehicleRequest->operationalTrip?->driver_id === $user->id ||
             $vehicleRequest->assignments()->where('driver_id', $user->id)->exists() ||
             \App\Models\OperationalTrip::where('request_id', $vehicleRequest->id)->where('driver_id', $user->id)->exists() ||
@@ -568,9 +614,16 @@ class RequestController extends Controller
         $trips = \App\Models\OperationalTrip::where('request_id', $vehicleRequest->id)->get();
         $myTrip = $trips->firstWhere('driver_id', $user->id) ?? $trips->first();
 
-        $vehicle = $myTrip?->vehicle 
-            ?? $vehicleRequest->vehicle 
-            ?? ($vehicleRequest->vehicle_id ? \App\Models\Vehicle::find($vehicleRequest->vehicle_id) : null);
+        $vehicle = null;
+        if ($vehicleRequest->trip_mode === 'split_drop_pickup' && (int)$user->id === (int)$vehicleRequest->return_driver_id) {
+            $vehicle = $vehicleRequest->returnVehicle 
+                ?? ($vehicleRequest->return_vehicle_id ? \App\Models\Vehicle::find($vehicleRequest->return_vehicle_id) : null)
+                ?? $myTrip?->vehicle;
+        } else {
+            $vehicle = $myTrip?->vehicle 
+                ?? $vehicleRequest->vehicle 
+                ?? ($vehicleRequest->vehicle_id ? \App\Models\Vehicle::find($vehicleRequest->vehicle_id) : null);
+        }
 
         if (!$vehicle && $vehicleRequest->itineraries()->exists()) {
             $activeIt = $vehicleRequest->itineraries()
@@ -603,39 +656,90 @@ class RequestController extends Controller
         }
 
         \Illuminate\Support\Facades\DB::transaction(function () use ($vehicleRequest, $user, $startKm, $myTrip, $vehicle) {
-            // Update request start_km
-            $vehicleRequest->update(['start_km' => $startKm]);
+            if ($vehicleRequest->trip_mode === 'split_drop_pickup') {
+                $isDepartureDriver = ((int)$user->id === (int)$vehicleRequest->driver_id);
+                $isReturnDriver = ((int)$user->id === (int)$vehicleRequest->return_driver_id);
+                $isDepartureDone = !empty($vehicleRequest->departure_checked_in_at);
 
-            // Update operational trip for this driver
-            if ($myTrip) {
-                $myTrip->update(['start_km' => $startKm]);
-                if ($myTrip->vehicle && ($myTrip->vehicle->odometer === null || $startKm >= $myTrip->vehicle->odometer)) {
-                    $myTrip->vehicle->update(['odometer' => $startKm]);
-                }
-            }
-
-            // Update active itinerary if present
-            if ($vehicleRequest->itineraries()->exists()) {
-                $activeIt = $vehicleRequest->itineraries()
-                    ->where(function($q) use ($user) {
-                        $q->where('driver_id', $user->id)->orWhereNull('driver_id');
-                    })
-                    ->whereIn('status', ['pending', 'assigned', 'on_going'])
-                    ->orderBy('date', 'asc')
-                    ->first();
-                if ($activeIt) {
-                    $activeIt->update(['start_km' => $startKm]);
-                    if ($activeIt->vehicle && ($activeIt->vehicle->odometer === null || $startKm >= $activeIt->vehicle->odometer)) {
-                        $activeIt->vehicle->update(['odometer' => $startKm]);
+                if (!$isDepartureDone || ($isDepartureDriver && !$isReturnDriver)) {
+                    $vehicleRequest->update([
+                        'departure_start_km' => $startKm,
+                        'start_km'           => $startKm,
+                    ]);
+                    if ($vehicleRequest->pool_group_id) {
+                        VehicleRequest::where('pool_group_id', $vehicleRequest->pool_group_id)
+                            ->where('id', '!=', $vehicleRequest->id)
+                            ->whereNull('departure_checked_out_at')
+                            ->whereNull('security_checked_out_at')
+                            ->update([
+                                'departure_start_km' => $startKm,
+                                'start_km'           => $startKm,
+                            ]);
+                    }
+                    if ($myTrip) {
+                        $myTrip->update(['start_km' => $startKm]);
+                    }
+                    if ($vehicleRequest->vehicle && ($vehicleRequest->vehicle->odometer === null || $startKm >= $vehicleRequest->vehicle->odometer)) {
+                        $vehicleRequest->vehicle->update(['odometer' => $startKm]);
+                    }
+                } else {
+                    $vehicleRequest->update([
+                        'return_start_km' => $startKm,
+                    ]);
+                    if ($myTrip) {
+                        $myTrip->update(['start_km' => $startKm]);
+                    }
+                    $retVeh = $vehicleRequest->returnVehicle ?? $vehicle;
+                    if ($retVeh && ($retVeh->odometer === null || $startKm >= $retVeh->odometer)) {
+                        $retVeh->update(['odometer' => $startKm]);
                     }
                 }
-            }
+            } else {
+                // Update request start_km
+                $vehicleRequest->update(['start_km' => $startKm]);
 
-            // Update request vehicle odometer if available
-            if ($vehicleRequest->vehicle && ($vehicleRequest->vehicle->odometer === null || $startKm >= $vehicleRequest->vehicle->odometer)) {
-                $vehicleRequest->vehicle->update(['odometer' => $startKm]);
-            } elseif ($vehicle && ($vehicle->odometer === null || $startKm >= $vehicle->odometer)) {
-                $vehicle->update(['odometer' => $startKm]);
+                if ($vehicleRequest->pool_group_id) {
+                    VehicleRequest::where('pool_group_id', $vehicleRequest->pool_group_id)
+                        ->where('id', '!=', $vehicleRequest->id)
+                        ->whereNull('departure_checked_out_at')
+                        ->whereNull('security_checked_out_at')
+                        ->update([
+                            'departure_start_km' => $startKm,
+                            'start_km'           => $startKm,
+                        ]);
+                }
+
+                // Update operational trip for this driver
+                if ($myTrip) {
+                    $myTrip->update(['start_km' => $startKm]);
+                    if ($myTrip->vehicle && ($myTrip->vehicle->odometer === null || $startKm >= $myTrip->vehicle->odometer)) {
+                        $myTrip->vehicle->update(['odometer' => $startKm]);
+                    }
+                }
+
+                // Update active itinerary if present
+                if ($vehicleRequest->itineraries()->exists()) {
+                    $activeIt = $vehicleRequest->itineraries()
+                        ->where(function($q) use ($user) {
+                            $q->where('driver_id', $user->id)->orWhereNull('driver_id');
+                        })
+                        ->whereIn('status', ['pending', 'assigned', 'on_going'])
+                        ->orderBy('date', 'asc')
+                        ->first();
+                    if ($activeIt) {
+                        $activeIt->update(['start_km' => $startKm]);
+                        if ($activeIt->vehicle && ($activeIt->vehicle->odometer === null || $startKm >= $activeIt->vehicle->odometer)) {
+                            $activeIt->vehicle->update(['odometer' => $startKm]);
+                        }
+                    }
+                }
+
+                // Update request vehicle odometer if available
+                if ($vehicleRequest->vehicle && ($vehicleRequest->vehicle->odometer === null || $startKm >= $vehicleRequest->vehicle->odometer)) {
+                    $vehicleRequest->vehicle->update(['odometer' => $startKm]);
+                } elseif ($vehicle && ($vehicle->odometer === null || $startKm >= $vehicle->odometer)) {
+                    $vehicle->update(['odometer' => $startKm]);
+                }
             }
         });
 
@@ -645,7 +749,8 @@ class RequestController extends Controller
             'data' => new RequestResource($vehicleRequest->fresh([
                 'user', 'approvals.approver', 'operationalTrip.vehicle', 'operationalTrip.driver',
                 'operationalTrips.driver', 'operationalTrips.vehicle', 'assignments.driver',
-                'passengers.department', 'driver', 'vehicle', 'itineraries.driver', 'itineraries.vehicle'
+                'passengers.department', 'driver', 'vehicle', 'returnDriver', 'returnVehicle',
+                'itineraries.driver', 'itineraries.vehicle'
             ])),
         ], 200);
     }
@@ -656,6 +761,7 @@ class RequestController extends Controller
 
         // Check authorization:
         $isAssigned = $vehicleRequest->driver_id === $user->id ||
+            $vehicleRequest->return_driver_id === $user->id ||
             $vehicleRequest->operationalTrip?->driver_id === $user->id ||
             $vehicleRequest->assignments()->where('driver_id', $user->id)->exists() ||
             \App\Models\OperationalTrip::where('request_id', $vehicleRequest->id)->where('driver_id', $user->id)->exists() ||
@@ -675,11 +781,20 @@ class RequestController extends Controller
         $trips = \App\Models\OperationalTrip::where('request_id', $vehicleRequest->id)->get();
         $myTrip = $trips->firstWhere('driver_id', $user->id) ?? $trips->first();
 
-        $vehicle = $myTrip?->vehicle 
-            ?? $vehicleRequest->vehicle 
-            ?? ($vehicleRequest->vehicle_id ? \App\Models\Vehicle::find($vehicleRequest->vehicle_id) : null);
-
-        $stKm = $myTrip?->start_km ?? $vehicleRequest->start_km ?? 0;
+        $vehicle = null;
+        if ($vehicleRequest->trip_mode === 'split_drop_pickup' && (int)$user->id === (int)$vehicleRequest->return_driver_id) {
+            $vehicle = $vehicleRequest->returnVehicle 
+                ?? ($vehicleRequest->return_vehicle_id ? \App\Models\Vehicle::find($vehicleRequest->return_vehicle_id) : null)
+                ?? $myTrip?->vehicle;
+            $stKm = $vehicleRequest->return_start_km ?? $myTrip?->start_km ?? 0;
+        } else {
+            $vehicle = $myTrip?->vehicle 
+                ?? $vehicleRequest->vehicle 
+                ?? ($vehicleRequest->vehicle_id ? \App\Models\Vehicle::find($vehicleRequest->vehicle_id) : null);
+            $stKm = ($vehicleRequest->trip_mode === 'split_drop_pickup')
+                ? ($vehicleRequest->departure_start_km ?? $vehicleRequest->start_km ?? 0)
+                : ($myTrip?->start_km ?? $vehicleRequest->start_km ?? 0);
+        }
 
         $activeIt = null;
         if ($vehicleRequest->itineraries()->exists()) {
@@ -707,10 +822,95 @@ class RequestController extends Controller
             ], 422);
         }
 
+        $diffKm = $endKm - $stKm;
+        $forceConfirm = $httpRequest->boolean('force_confirm');
+        if ($stKm > 0 && $diffKm > 1000 && !$forceConfirm) {
+            return response()->json([
+                'status'               => 'error',
+                'require_confirmation' => true,
+                'diff_km'              => $diffKm,
+                'message'              => 'Jarak tempuh terdeteksi sangat tinggi (+' . number_format($diffKm, 0, ',', '.') . ' KM). Harap periksa kembali apakah angka spidometer ini sudah benar dan bukan salah ketik.',
+            ], 422);
+        }
+
         $totKm = max(0, $endKm - $stKm);
         $isSecurityCheckedIn = !empty($vehicleRequest->security_checked_in_at) || ($myTrip && !empty($myTrip->security_checked_in_at));
 
         \Illuminate\Support\Facades\DB::transaction(function () use ($vehicleRequest, $user, $endKm, $totKm, $myTrip, $vehicle, $activeIt, $isSecurityCheckedIn) {
+            if ($vehicleRequest->trip_mode === 'split_drop_pickup') {
+                $isDepartureDriver = ((int)$user->id === (int)$vehicleRequest->driver_id);
+                $isReturnDriver = ((int)$user->id === (int)$vehicleRequest->return_driver_id);
+                $isDepartureDone = !empty($vehicleRequest->departure_checked_in_at);
+
+                if (!$isDepartureDone || ($isDepartureDriver && !$isReturnDriver)) {
+                    // Sesi 1: Antar
+                    $depStartKm = $vehicleRequest->departure_start_km ?? $vehicleRequest->start_km ?? 0;
+                    $depEffectiveEndKm = $endKm;
+                    $depTotKm = max(0, $depEffectiveEndKm - $depStartKm);
+
+                    $reqUpdates = [
+                        'departure_end_km'   => $depEffectiveEndKm,
+                        'departure_total_km' => $depTotKm,
+                        'status'             => RequestStatus::DRIVER_ASSIGNED,
+                    ];
+                    $vehicleRequest->update($reqUpdates);
+
+                    if ($myTrip) {
+                        $myTrip->update([
+                            'end_km'       => $endKm,
+                            'total_km'     => $depTotKm,
+                            'status'       => 'completed',
+                            'end_datetime' => now(),
+                        ]);
+                    }
+
+                    if ($vehicle) {
+                        $vehicle->update([
+                            'status'   => 'Available',
+                            'odometer' => $depEffectiveEndKm,
+                        ]);
+                    }
+                    \App\Services\DriverTaskQueueService::restorePendingDriverDuty($user->id);
+
+                    return;
+                } else {
+                    // Sesi 2: Jemput
+                    $retStartKm = $vehicleRequest->return_start_km ?? 0;
+                    $retEffectiveEndKm = $endKm;
+                    $retTotKm = max(0, $retEffectiveEndKm - $retStartKm);
+                    $totalKmCombined = ($vehicleRequest->departure_total_km ?? 0) + $retTotKm;
+
+                    $reqUpdates = [
+                        'return_end_km'   => $retEffectiveEndKm,
+                        'return_total_km' => $retTotKm,
+                        'end_km'          => $retEffectiveEndKm,
+                        'total_km'        => $totalKmCombined,
+                        'status'          => RequestStatus::COMPLETED,
+                        'completed_at'    => now(),
+                    ];
+                    $vehicleRequest->update($reqUpdates);
+
+                    if ($myTrip) {
+                        $myTrip->update([
+                            'end_km'       => $endKm,
+                            'total_km'     => $retTotKm,
+                            'status'       => 'completed',
+                            'end_datetime' => now(),
+                        ]);
+                    }
+
+                    if ($vehicle) {
+                        $vehicle->update([
+                            'status'   => 'Available',
+                            'odometer' => $retEffectiveEndKm,
+                        ]);
+                    }
+                    \App\Services\DriverTaskQueueService::restorePendingDriverDuty($user->id);
+
+                    return;
+                }
+            }
+
             $reqUpdates = [
                 'end_km'   => $endKm,
                 'total_km' => $totKm,
@@ -956,13 +1156,14 @@ class RequestController extends Controller
             }
         } else {
             $isAssigned = $vehicleRequest->driver_id === $user->id ||
+                $vehicleRequest->return_driver_id === $user->id ||
                 $vehicleRequest->operationalTrip?->driver_id === $user->id ||
                 $vehicleRequest->assignments()->where('driver_id', $user->id)->exists() ||
                 \App\Models\OperationalTrip::where('request_id', $vehicleRequest->id)->where('driver_id', $user->id)->exists() ||
                 \App\Models\RequestItinerary::where('request_id', $vehicleRequest->id)->where('driver_id', $user->id)->exists();
 
-            if (!$isAssigned && !$user->hasRoleDirect('Admin') && !$user->isHrGaHead()) {
-                return response()->json(['status' => 'error', 'message' => 'Unauthorized. Hanya driver yang ditugaskan atau Kepala Departemen HRD&GA yang dapat menyelesaikan perjalanan.'], 403);
+            if (!$isAssigned && !$user->hasRoleDirect('Admin') && !$user->isHrGaHead() && !$user->hasRoleDirect('GA')) {
+                return response()->json(['status' => 'error', 'message' => 'Unauthorized. Hanya driver yang ditugaskan atau Admin/GA yang dapat menyelesaikan perjalanan.'], 403);
             }
         }
 
@@ -977,6 +1178,19 @@ class RequestController extends Controller
                 'status' => 'error',
                 'message' => "KM Akhir (" . number_format($inputEndKm, 0, ',', '.') . ") tidak boleh lebih kecil dari KM Awal (" . number_format($stKm, 0, ',', '.') . ")."
             ], 422);
+        }
+
+        if ($inputEndKm !== null && $stKm > 0) {
+            $diffKm = $inputEndKm - $stKm;
+            $forceConfirm = $httpRequest->boolean('force_confirm');
+            if ($diffKm > 1000 && !$forceConfirm) {
+                return response()->json([
+                    'status'               => 'error',
+                    'require_confirmation' => true,
+                    'diff_km'              => $diffKm,
+                    'message'              => "Jarak tempuh terdeteksi sangat tinggi (+" . number_format($diffKm, 0, ',', '.') . " KM). Harap periksa kembali apakah angka spidometer ini sudah benar dan bukan salah ketik.",
+                ], 422);
+            }
         }
 
         $totKm = ($inputEndKm !== null && $stKm > 0) ? max(0, $inputEndKm - $stKm) : null;
@@ -1006,13 +1220,27 @@ class RequestController extends Controller
         \Illuminate\Support\Facades\DB::transaction(function () use ($vehicleRequest, $user, $inputEndKm, $totKm, &$errorResponse) {
             $itineraries = $vehicleRequest->itineraries;
             if ($itineraries->isNotEmpty()) {
-                // Find the itinerary for the logged-in driver that is currently 'on_going'
+                // Find the itinerary for the logged-in driver that is currently 'on_going' or checked-in by gate security
                 $activeItinerary = $itineraries->first(function ($it) use ($user) {
-                    return $it->driver_id === $user->id && $it->status === 'on_going';
+                    $isDriver = ((int)$it->driver_id === (int)$user->id);
+                    $isActive = $it->status === 'on_going' 
+                        || $it->morning_status === 'on_going' 
+                        || $it->afternoon_status === 'on_going'
+                        || ($it->morning_checked_in_at !== null && empty($it->end_km))
+                        || ($it->afternoon_checked_in_at !== null && empty($it->end_km))
+                        || ($it->security_checked_in_at !== null && empty($it->end_km));
+                    return $isDriver && $isActive;
                 });
 
                 if (!$activeItinerary) {
-                    $errorResponse = response()->json(['status' => 'error', 'message' => 'Tidak ditemukan jadwal penugasan harian Anda yang berstatus sedang berjalan (on_going).'], 422);
+                    // Fallback: any active or pending itinerary of this driver that is not yet completed
+                    $activeItinerary = $itineraries->first(function ($it) use ($user) {
+                        return ((int)$it->driver_id === (int)$user->id) && $it->status !== 'completed';
+                    });
+                }
+
+                if (!$activeItinerary) {
+                    $errorResponse = response()->json(['status' => 'error', 'message' => 'Tidak ditemukan jadwal penugasan harian Anda yang berstatus sedang berjalan atau menunggu KM Akhir.'], 422);
                     return;
                 }
 
@@ -1023,22 +1251,25 @@ class RequestController extends Controller
                 }
 
                 // Determine if we are completing Sesi 1 or Sesi 2
-                if ($activeItinerary->morning_status === 'on_going') {
+                if ($activeItinerary->morning_status === 'on_going' || ($activeItinerary->morning_checked_in_at !== null && empty($activeItinerary->end_km))) {
                     $itUpdateData['morning_status'] = 'completed';
-                    $itUpdateData['morning_checked_in_at'] = now();
-                    $itUpdateData['morning_checkin_by'] = $user->name;
+                    $itUpdateData['morning_checked_in_at'] = $activeItinerary->morning_checked_in_at ?? now();
+                    $itUpdateData['morning_checkin_by'] = $activeItinerary->morning_checkin_by ?? $user->name;
 
                     // If no afternoon destination, complete the itinerary status
                     if (empty($activeItinerary->afternoon_destination)) {
                         $itUpdateData['status'] = 'completed';
-                        $itUpdateData['security_checked_in_at'] = now();
+                        $itUpdateData['security_checked_in_at'] = $activeItinerary->security_checked_in_at ?? now();
                     }
-                } else if ($activeItinerary->afternoon_status === 'on_going') {
+                } else if ($activeItinerary->afternoon_status === 'on_going' || ($activeItinerary->afternoon_checked_in_at !== null && empty($activeItinerary->end_km))) {
                     $itUpdateData['afternoon_status'] = 'completed';
-                    $itUpdateData['afternoon_checked_in_at'] = now();
-                    $itUpdateData['afternoon_checkin_by'] = $user->name;
+                    $itUpdateData['afternoon_checked_in_at'] = $activeItinerary->afternoon_checked_in_at ?? now();
+                    $itUpdateData['afternoon_checkin_by'] = $activeItinerary->afternoon_checkin_by ?? $user->name;
                     $itUpdateData['status'] = 'completed';
-                    $itUpdateData['security_checked_in_at'] = now();
+                    $itUpdateData['security_checked_in_at'] = $activeItinerary->security_checked_in_at ?? now();
+                } else {
+                    $itUpdateData['status'] = 'completed';
+                    $itUpdateData['security_checked_in_at'] = $activeItinerary->security_checked_in_at ?? now();
                 }
 
                 $activeItinerary->update($itUpdateData);
@@ -1067,6 +1298,106 @@ class RequestController extends Controller
                         $reqEndData['total_km'] = $totKm;
                     }
                     $vehicleRequest->update($reqEndData);
+                }
+            } elseif ($vehicleRequest->trip_mode === 'split_drop_pickup') {
+                $isDepartureDriver = ((int)$user->id === (int)$vehicleRequest->driver_id);
+                $isReturnDriver = ((int)$user->id === (int)$vehicleRequest->return_driver_id);
+                $isDepartureDone = !empty($vehicleRequest->departure_checked_in_at);
+
+                if (!$isDepartureDone || ($isDepartureDriver && !$isReturnDriver)) {
+                    // Sesi 1: Antar
+                    $depStartKm = $vehicleRequest->departure_start_km ?? $vehicleRequest->start_km ?? 0;
+                    $depEffectiveEndKm = $inputEndKm ?? $depStartKm;
+                    $depTotKm = ($inputEndKm !== null && $depStartKm > 0) ? max(0, $depEffectiveEndKm - $depStartKm) : null;
+
+                    $reqUpdates = [
+                        'departure_checked_in_at' => $vehicleRequest->departure_checked_in_at ?? now(),
+                        'departure_checkin_by'    => $vehicleRequest->departure_checkin_by ?? $user->name,
+                        'status'                  => RequestStatus::ON_GOING, // Tetap ON_GOING!
+                    ];
+                    if ($inputEndKm !== null) {
+                        $reqUpdates['departure_end_km']   = $depEffectiveEndKm;
+                        $reqUpdates['departure_total_km'] = $depTotKm;
+                    }
+                    $vehicleRequest->update($reqUpdates);
+
+                    // Update Trip 1
+                    $trip1 = \App\Models\OperationalTrip::where('request_id', $vehicleRequest->id)
+                        ->where('driver_id', $vehicleRequest->driver_id)
+                        ->orderBy('id', 'asc')
+                        ->first();
+                    if ($trip1) {
+                        $trip1->update([
+                            'status'                 => 'completed',
+                            'security_checked_in_at' => $trip1->security_checked_in_at ?? now(),
+                            'end_datetime'           => now(),
+                            'end_km'                 => $inputEndKm ?? $trip1->end_km,
+                            'total_km'               => $depTotKm ?? $trip1->total_km,
+                        ]);
+                    }
+
+                    // Release Driver 1 & Mobil 1 ke AVAILABLE
+                    if ($vehicleRequest->driver_id) {
+                        \App\Services\DriverTaskQueueService::restorePendingDriverDuty($vehicleRequest->driver_id);
+                    }
+                    if ($vehicleRequest->vehicle) {
+                        $vData = ['status' => 'Available'];
+                        if ($inputEndKm !== null) {
+                            $vData['odometer'] = $depEffectiveEndKm;
+                        }
+                        $vehicleRequest->vehicle->update($vData);
+                    }
+                } else {
+                    // Sesi 2: Jemput -> RESMI COMPLETED
+                    $retStartKm = $vehicleRequest->return_start_km ?? 0;
+                    $retEffectiveEndKm = $inputEndKm ?? $retStartKm;
+                    $retTotKm = ($inputEndKm !== null && $retStartKm > 0) ? max(0, $retEffectiveEndKm - $retStartKm) : null;
+                    $totalKmCombined = ($vehicleRequest->departure_total_km ?? 0) + ($retTotKm ?? 0);
+
+                    $reqUpdates = [
+                        'status'                 => RequestStatus::COMPLETED,
+                        'completed_at'           => now(),
+                        'security_checked_in_at' => $vehicleRequest->security_checked_in_at ?? now(),
+                        'security_checkin_by'    => $vehicleRequest->security_checkin_by ?? $user->name,
+                        'return_checked_in_at'   => $vehicleRequest->return_checked_in_at ?? now(),
+                        'return_checkin_by'      => $vehicleRequest->return_checkin_by ?? $user->name,
+                    ];
+                    if ($inputEndKm !== null) {
+                        $reqUpdates['return_end_km']   = $retEffectiveEndKm;
+                        $reqUpdates['return_total_km'] = $retTotKm;
+                        $reqUpdates['end_km']          = $retEffectiveEndKm;
+                        $reqUpdates['total_km']        = $totalKmCombined;
+                    }
+                    $vehicleRequest->update($reqUpdates);
+
+                    // Update Trip 2
+                    $retDriverId = $vehicleRequest->return_driver_id ?? $vehicleRequest->driver_id;
+                    $trip2 = \App\Models\OperationalTrip::where('request_id', $vehicleRequest->id)
+                        ->where('driver_id', $retDriverId)
+                        ->orderBy('id', 'desc')
+                        ->first();
+                    if ($trip2) {
+                        $trip2->update([
+                            'status'                 => 'completed',
+                            'security_checked_in_at' => $trip2->security_checked_in_at ?? now(),
+                            'end_datetime'           => now(),
+                            'end_km'                 => $inputEndKm ?? $trip2->end_km,
+                            'total_km'               => $retTotKm ?? $trip2->total_km,
+                        ]);
+                    }
+
+                    // Release Driver 2 & Mobil 2 ke AVAILABLE
+                    if ($retDriverId) {
+                        \App\Services\DriverTaskQueueService::restorePendingDriverDuty($retDriverId);
+                    }
+                    $retVehicle = $vehicleRequest->returnVehicle ?? $vehicleRequest->vehicle;
+                    if ($retVehicle) {
+                        $vData = ['status' => 'Available'];
+                        if ($inputEndKm !== null) {
+                            $vData['odometer'] = $retEffectiveEndKm;
+                        }
+                        $retVehicle->update($vData);
+                    }
                 }
             } else {
                 // Regular single-day request
@@ -1230,6 +1561,48 @@ class RequestController extends Controller
         ], 200);
     }
 
+    public function reassignReturnDriver(Request $request, VehicleRequest $vehicleRequest, AssignDriverAction $action): JsonResponse
+    {
+        $user = Auth::user();
+        $isAuthorized = $user && (
+            $user->hasRoleDirect(['Admin', 'admin', 'GA', 'ga', 'Driver Coordinator', 'driver coordinator']) ||
+            $user->isHrGaHead() ||
+            ($user->isHrGaDepartment() && $user->hasRoleDirect(['Approver', 'approver']))
+        );
+
+        if (!$isAuthorized) {
+            return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
+        }
+
+        $validated = $request->validate([
+            'return_driver_id'  => 'required|exists:users,id',
+            'return_vehicle_id' => 'nullable|exists:vehicles,id',
+            'notes'             => 'nullable|string|max:1000',
+        ]);
+
+        try {
+            $updated = $action->reassignReturnTrip(
+                $vehicleRequest,
+                (int)$validated['return_driver_id'],
+                !empty($validated['return_vehicle_id']) ? (int)$validated['return_vehicle_id'] : null,
+                $validated['notes'] ?? null
+            );
+
+            return response()->json([
+                'status'  => 'success',
+                'message' => 'Supir & armada sesi penjemputan berhasil diperbarui.',
+                'data'    => new RequestResource($updated->fresh([
+                    'user', 'driver', 'vehicle', 'returnDriver', 'returnVehicle', 'assignments.driver', 'passengers.department'
+                ])),
+            ], 200);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+    }
+
     private function storePublicFileSafely(\Illuminate\Http\UploadedFile $file, string $folder): ?string
     {
         try {
@@ -1267,6 +1640,51 @@ class RequestController extends Controller
             } catch (\Throwable $ex) {
                 return null;
             }
+        }
+    }
+
+    /**
+     * Pool return penjemputan across multiple requests.
+     */
+    public function poolReturn(Request $request, AssignDriverAction $action): JsonResponse
+    {
+        $user = Auth::user();
+        $isAuthorized = $user && (
+            $user->hasRoleDirect(['Admin', 'admin', 'GA', 'ga', 'Driver Coordinator', 'driver coordinator']) ||
+            $user->isHrGaHead() ||
+            ($user->isHrGaDepartment() && $user->hasRoleDirect(['Approver', 'approver']))
+        );
+
+        if (!$isAuthorized) {
+            return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
+        }
+
+        $validated = $request->validate([
+            'request_ids'       => 'required|array|min:2',
+            'request_ids.*'     => 'required|integer|exists:requests,id',
+            'return_driver_id'  => 'required|integer|exists:users,id',
+            'return_vehicle_id' => 'nullable|integer|exists:vehicles,id',
+            'notes'             => 'nullable|string|max:1000',
+        ]);
+
+        try {
+            $updatedList = $action->poolReturnTrips(
+                $validated['request_ids'],
+                (int)$validated['return_driver_id'],
+                !empty($validated['return_vehicle_id']) ? (int)$validated['return_vehicle_id'] : null,
+                $validated['notes'] ?? null
+            );
+
+            return response()->json([
+                'status'  => 'success',
+                'message' => 'Penjemputan berhasil digabungkan (Shared Return Pickup) untuk ' . count($updatedList) . ' permohonan.',
+                'data'    => \App\Http\Resources\RequestResource::collection(collect($updatedList)),
+            ], 200);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => $e->getMessage(),
+            ], 422);
         }
     }
 }

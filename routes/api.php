@@ -104,6 +104,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/requests/{vehicleRequest}/record-end-km', [RequestController::class, 'recordEndKm']);
     Route::post('/requests/{vehicleRequest}/adjust-driver', [RequestController::class, 'adjustDriver']);
     Route::post('/requests/{vehicleRequest}/rate-driver', [RequestController::class, 'rateDriver']);
+    Route::post('/requests/{vehicleRequest}/reassign-return-driver', [RequestController::class, 'reassignReturnDriver']);
+    Route::post('/requests/pool-return', [RequestController::class, 'poolReturn']);
     Route::post('/requests/{vehicleRequest}/daily-assignments', [AssignmentController::class, 'storeDailyAssignments']);
 
 
@@ -129,6 +131,7 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // ===== ASSIGNMENT ENDPOINTS =====
     Route::get('/assignments', [AssignmentController::class, 'index']);
+    Route::post('/assignments/pool', [AssignmentController::class, 'poolStore']);
     Route::post('/assignments', [AssignmentController::class, 'store']);
     Route::get('/assignments/{assignment}', [AssignmentController::class, 'show']);
     Route::put('/assignments/{assignment}', [AssignmentController::class, 'update']);
