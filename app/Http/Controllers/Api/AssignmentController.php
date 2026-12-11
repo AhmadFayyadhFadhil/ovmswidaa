@@ -345,11 +345,13 @@ class AssignmentController extends Controller
                 try {
                     \App\Services\EmailNotificationService::sendDriverAssigned($refreshedReq, $assignment);
                 } catch (\Throwable $mailErr) {
-                    \Log::warning('Failed sending driver assigned email: ' . $mailErr->getMessage());
+                    try {
+                        \Log::warning('Failed sending driver assigned email: ' . $mailErr->getMessage());
+                    } catch (\Throwable $logErr) {}
                 }
             }
 
-            $warningNotes = [];
+            $warningNotes = $action->getPreemptionWarnings();
             foreach ($vehicleIds as $vId) {
                 $unf = \App\Services\TripAvailabilityGuardService::getUnfinishedTripForVehicle((int)$vId, (int)$vehicleRequest->id);
                 if ($unf) {
@@ -359,7 +361,7 @@ class AssignmentController extends Controller
 
             $successMsg = 'Kendaraan berhasil di-assign ke driver.';
             if (!empty($warningNotes)) {
-                $successMsg .= ' Catatan Antrean: ' . implode(' ', $warningNotes);
+                $successMsg .= ' ' . implode(' ', $warningNotes);
             }
 
             return response()->json([
@@ -371,13 +373,21 @@ class AssignmentController extends Controller
                     'request' => $vehicleRequest->fresh(['user', 'passengers', 'driver', 'vehicle']),
                 ],
             ], 201);
+        } catch (\Illuminate\Validation\ValidationException $ve) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => collect($ve->errors())->flatten()->first() ?: 'Terjadi kesalahan validasi penugasan.',
+                'errors'  => $ve->errors(),
+            ], 422);
         } catch (\Throwable $e) {
-            \Log::error('Assignment creation error:', [
-                'message' => $e->getMessage(),
-                'file' => $e->getFile(),
-                'line' => $e->getLine(),
-                'trace' => $e->getTraceAsString()
-            ]);
+            try {
+                \Log::error('Assignment creation error:', [
+                    'message' => $e->getMessage(),
+                    'file' => $e->getFile(),
+                    'line' => $e->getLine(),
+                    'trace' => $e->getTraceAsString()
+                ]);
+            } catch (\Throwable $logErr) {}
             return response()->json(['status' => 'error', 'message' => $e->getMessage()], 422);
         }
     }
@@ -750,12 +760,20 @@ class AssignmentController extends Controller
                 'message' => 'Penugasan harian berhasil disimpan',
                 'data' => new RequestResource($vehicleRequest->fresh(['user', 'passengers.department', 'itineraries.driver', 'itineraries.vehicle', 'operationalTrips.driver', 'operationalTrips.vehicle', 'assignments.driver', 'approvals.approver', 'driver', 'vehicle', 'operationalTrip.driver', 'operationalTrip.vehicle'])),
             ], 200);
+        } catch (\Illuminate\Validation\ValidationException $ve) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => collect($ve->errors())->flatten()->first() ?: 'Terjadi kesalahan validasi penugasan harian.',
+                'errors'  => $ve->errors(),
+            ], 422);
         } catch (\Throwable $e) {
-            \Log::error('Daily assignment error:', [
-                'message' => $e->getMessage(),
-                'file' => $e->getFile(),
-                'line' => $e->getLine(),
-            ]);
+            try {
+                \Log::error('Daily assignment error:', [
+                    'message' => $e->getMessage(),
+                    'file' => $e->getFile(),
+                    'line' => $e->getLine(),
+                ]);
+            } catch (\Throwable $logErr) {}
             return response()->json(['status' => 'error', 'message' => $e->getMessage()], 422);
         }
     }

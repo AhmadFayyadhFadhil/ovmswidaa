@@ -11,8 +11,17 @@ use Exception;
 
 class AssignDriverAction
 {
+    private array $preemptionWarnings = [];
+
+    public function getPreemptionWarnings(): array
+    {
+        return array_values(array_unique($this->preemptionWarnings));
+    }
+
     public function execute(Request $request, int $driverId, int $vehicleId, ?string $notes = null, array $data = []): Assignment
     {
+        $this->preemptionWarnings = [];
+
         $createdAssignment = DB::transaction(function () use ($request, $driverId, $vehicleId, $notes, $data) {
             // Determine effective start_time, duration, and end_time
             $effectiveStartTime = !empty($data['start_time']) 
@@ -307,8 +316,38 @@ class AssignDriverAction
     }
 
     /**
-     * Validate driver doesn't have conflicting assignment at the same time
-     * Supports smart leg checking for split_drop_pickup requests
+     * Build base conflict query for driver/vehicle time overlap checks.
+     */
+    private function buildConflictBaseQuery(Request $request, ?string $ignorePoolGroupId = null, array $ignoreRequestIds = [])
+    {
+        $query = Request::whereNotIn('status', ['completed', 'cancelled', 'rejected']);
+
+        if (!empty($ignoreRequestIds)) {
+            $query->whereNotIn('id', array_unique(array_merge([$request->id], $ignoreRequestIds)));
+        } else {
+            $query->where('id', '!=', $request->id);
+        }
+
+        $poolGroup = $ignorePoolGroupId ?? $request->pool_group_id ?? $request->return_pool_group_id;
+        if (!empty($poolGroup)) {
+            $query->where(function ($q) use ($poolGroup) {
+                $q->where(function ($sub) use ($poolGroup) {
+                    $sub->whereNull('pool_group_id')
+                        ->orWhere('pool_group_id', '!=', $poolGroup);
+                })->where(function ($sub) use ($poolGroup) {
+                    $sub->whereNull('return_pool_group_id')
+                        ->orWhere('return_pool_group_id', '!=', $poolGroup);
+                });
+            });
+        }
+
+        return $query;
+    }
+
+    /**
+     * Validate driver doesn't have conflicting assignment at the same time.
+     * Supports per-session leg checking for split_drop_pickup and prioritizes new requests
+     * over tentative (unstarted) return/pickup assignments.
      */
     private function validateDriverTimeConflict(int $driverId, Request $request, ?\Carbon\Carbon $effectiveStartTime = null, ?\Carbon\Carbon $effectiveEndTime = null, ?string $ignorePoolGroupId = null, array $ignoreRequestIds = []): void
     {
@@ -319,65 +358,83 @@ class AssignDriverAction
             return; // Cannot validate without time range
         }
 
-        $conflictQuery = Request::where(function ($dQuery) use ($driverId) {
+        $baseQuery = $this->buildConflictBaseQuery($request, $ignorePoolGroupId, $ignoreRequestIds)
+            ->where(function ($dQuery) use ($driverId) {
                 $dQuery->where('driver_id', $driverId)
                        ->orWhere('return_driver_id', $driverId);
-            })
-            ->whereNotIn('status', ['completed', 'cancelled', 'rejected']);
-
-        if (!empty($ignoreRequestIds)) {
-            $conflictQuery->whereNotIn('id', array_unique(array_merge([$request->id], $ignoreRequestIds)));
-        } else {
-            $conflictQuery->where('id', '!=', $request->id);
-        }
-
-        $poolGroup = $ignorePoolGroupId ?? $request->pool_group_id ?? $request->return_pool_group_id;
-        if (!empty($poolGroup)) {
-            $conflictQuery->where(function ($q) use ($poolGroup) {
-                $q->where(function ($sub) use ($poolGroup) {
-                    $sub->whereNull('pool_group_id')
-                        ->orWhere('pool_group_id', '!=', $poolGroup);
-                })->where(function ($sub) use ($poolGroup) {
-                    $sub->whereNull('return_pool_group_id')
-                        ->orWhere('return_pool_group_id', '!=', $poolGroup);
-                });
             });
-        }
 
-        $conflict = $conflictQuery->where(function ($q) use ($startTime, $endTime) {
-                $q->where(function ($sub) use ($startTime, $endTime) {
-                    // Check split trips: check overlap with departure leg or return leg independently
+        // 1. Check hard conflicts: standby trips, split departure leg for this driver, or ALREADY-STARTED split return leg
+        $hardConflict = (clone $baseQuery)->where(function ($q) use ($driverId, $startTime, $endTime) {
+                $q->where(function ($sub) use ($driverId, $startTime, $endTime) {
                     $sub->where('trip_mode', 'split_drop_pickup')
-                        ->where(function ($legs) use ($startTime, $endTime) {
-                            $legs->where(function ($dep) use ($startTime, $endTime) {
-                                $dep->where('start_time', '<', $endTime)
+                        ->where(function ($legs) use ($driverId, $startTime, $endTime) {
+                            $legs->where(function ($dep) use ($driverId, $startTime, $endTime) {
+                                $dep->where('driver_id', $driverId)
+                                    ->where('start_time', '<', $endTime)
                                     ->whereRaw('COALESCE(departure_checked_in_at, DATE_ADD(start_time, INTERVAL 3 HOUR)) > ?', [$startTime->format('Y-m-d H:i:s')]);
-                            })->orWhere(function ($ret) use ($startTime, $endTime) {
-                                $ret->whereNotNull('return_departure_time')
+                            })->orWhere(function ($ret) use ($driverId, $startTime, $endTime) {
+                                $ret->where('return_driver_id', $driverId)
+                                    ->where(function ($started) {
+                                        $started->whereNotNull('return_checked_out_at')
+                                                ->orWhereNotNull('return_start_km');
+                                    })
+                                    ->whereNotNull('return_departure_time')
                                     ->where('return_departure_time', '<', $endTime)
                                     ->where('end_time', '>', $startTime);
                             });
                         });
-                })->orWhere(function ($sub) use ($startTime, $endTime) {
-                    // Regular standby trips
+                })->orWhere(function ($sub) use ($driverId, $startTime, $endTime) {
                     $sub->where(function ($mode) {
                         $mode->whereNull('trip_mode')->orWhere('trip_mode', '!=', 'split_drop_pickup');
-                    })->where('start_time', '<', $endTime)
+                    })->where('driver_id', $driverId)
+                      ->where('start_time', '<', $endTime)
                       ->where('end_time', '>', $startTime);
                 });
             })
             ->first();
 
-        if ($conflict) {
+        if ($hardConflict) {
             throw \Illuminate\Validation\ValidationException::withMessages([
-                'driver_id' => 'Driver ini sudah ditugaskan ke request lain (#REQ-' . $conflict->id . ') pada rentang waktu yang sama (' . \Carbon\Carbon::parse($conflict->start_time)->format('d/m/Y H:i') . ' - ' . \Carbon\Carbon::parse($conflict->end_time)->format('d/m/Y H:i') . '). Silakan pilih driver lain atau sesuaikan jam keberangkatan.',
+                'driver_id' => 'Driver ini sudah ditugaskan ke request lain (#REQ-' . $hardConflict->id . ') pada rentang waktu yang sama (' . \Carbon\Carbon::parse($hardConflict->start_time)->format('d/m/Y H:i') . ' - ' . \Carbon\Carbon::parse($hardConflict->end_time)->format('d/m/Y H:i') . '). Silakan pilih driver lain atau sesuaikan jam keberangkatan.',
             ]);
+        }
+
+        // 2. Preempt tentative (unstarted) return/pickup leg on split_drop_pickup requests
+        $tentativeReturnConflicts = (clone $baseQuery)
+            ->where('trip_mode', 'split_drop_pickup')
+            ->where('return_driver_id', $driverId)
+            ->whereNull('return_checked_out_at')
+            ->whereNull('return_start_km')
+            ->whereNotNull('return_departure_time')
+            ->where('return_departure_time', '<', $endTime)
+            ->where('end_time', '>', $startTime)
+            ->get();
+
+        foreach ($tentativeReturnConflicts as $tentativeReq) {
+            $tentativeReq->update(['return_driver_id' => null]);
+
+            if ((int)$tentativeReq->driver_id !== $driverId) {
+                Assignment::where('request_id', $tentativeReq->id)
+                    ->where('driver_id', $driverId)
+                    ->whereNotIn('status', ['completed'])
+                    ->update(['status' => 'cancelled']);
+
+                \App\Models\OperationalTrip::where('request_id', $tentativeReq->id)
+                    ->where('driver_id', $driverId)
+                    ->whereNull('start_km')
+                    ->whereNull('security_checked_out_at')
+                    ->delete();
+            }
+
+            $this->preemptionWarnings[] = "Driver dialihkan dari jadwal jemput tentatif #REQ-{$tentativeReq->id}. Silakan atur supir jemput pengganti lewat tombol 'Ubah Supir Jemput' bila diperlukan.";
         }
     }
 
     /**
-     * Validate vehicle doesn't have conflicting assignment at the same time
-     * Supports smart leg checking for split_drop_pickup requests
+     * Validate vehicle doesn't have conflicting assignment at the same time.
+     * Supports per-session leg checking for split_drop_pickup and prioritizes new requests
+     * over tentative (unstarted) return/pickup assignments.
      */
     private function validateVehicleTimeConflict(int $vehicleId, Request $request, ?\Carbon\Carbon $effectiveStartTime = null, ?\Carbon\Carbon $effectiveEndTime = null, ?string $ignorePoolGroupId = null, array $ignoreRequestIds = []): void
     {
@@ -388,59 +445,70 @@ class AssignDriverAction
             return; // Cannot validate without time range
         }
 
-        $conflictQuery = Request::where(function ($vQuery) use ($vehicleId) {
+        $baseQuery = $this->buildConflictBaseQuery($request, $ignorePoolGroupId, $ignoreRequestIds)
+            ->where(function ($vQuery) use ($vehicleId) {
                 $vQuery->where('vehicle_id', $vehicleId)
                        ->orWhere('return_vehicle_id', $vehicleId);
-            })
-            ->whereNotIn('status', ['completed', 'cancelled', 'rejected']);
-
-        if (!empty($ignoreRequestIds)) {
-            $conflictQuery->whereNotIn('id', array_unique(array_merge([$request->id], $ignoreRequestIds)));
-        } else {
-            $conflictQuery->where('id', '!=', $request->id);
-        }
-
-        $poolGroup = $ignorePoolGroupId ?? $request->pool_group_id ?? $request->return_pool_group_id;
-        if (!empty($poolGroup)) {
-            $conflictQuery->where(function ($q) use ($poolGroup) {
-                $q->where(function ($sub) use ($poolGroup) {
-                    $sub->whereNull('pool_group_id')
-                        ->orWhere('pool_group_id', '!=', $poolGroup);
-                })->where(function ($sub) use ($poolGroup) {
-                    $sub->whereNull('return_pool_group_id')
-                        ->orWhere('return_pool_group_id', '!=', $poolGroup);
-                });
             });
-        }
 
-        $conflict = $conflictQuery->where(function ($q) use ($startTime, $endTime) {
-                $q->where(function ($sub) use ($startTime, $endTime) {
-                    // Check split trips: check overlap with departure leg or return leg independently
+        $hardConflict = (clone $baseQuery)->where(function ($q) use ($vehicleId, $startTime, $endTime) {
+                $q->where(function ($sub) use ($vehicleId, $startTime, $endTime) {
                     $sub->where('trip_mode', 'split_drop_pickup')
-                        ->where(function ($legs) use ($startTime, $endTime) {
-                            $legs->where(function ($dep) use ($startTime, $endTime) {
-                                $dep->where('start_time', '<', $endTime)
+                        ->where(function ($legs) use ($vehicleId, $startTime, $endTime) {
+                            $legs->where(function ($dep) use ($vehicleId, $startTime, $endTime) {
+                                $dep->where('vehicle_id', $vehicleId)
+                                    ->where('start_time', '<', $endTime)
                                     ->whereRaw('COALESCE(departure_checked_in_at, DATE_ADD(start_time, INTERVAL 3 HOUR)) > ?', [$startTime->format('Y-m-d H:i:s')]);
-                            })->orWhere(function ($ret) use ($startTime, $endTime) {
-                                $ret->whereNotNull('return_departure_time')
+                            })->orWhere(function ($ret) use ($vehicleId, $startTime, $endTime) {
+                                $ret->where('return_vehicle_id', $vehicleId)
+                                    ->where(function ($started) {
+                                        $started->whereNotNull('return_checked_out_at')
+                                                ->orWhereNotNull('return_start_km');
+                                    })
+                                    ->whereNotNull('return_departure_time')
                                     ->where('return_departure_time', '<', $endTime)
                                     ->where('end_time', '>', $startTime);
                             });
                         });
-                })->orWhere(function ($sub) use ($startTime, $endTime) {
-                    // Regular standby trips
+                })->orWhere(function ($sub) use ($vehicleId, $startTime, $endTime) {
                     $sub->where(function ($mode) {
                         $mode->whereNull('trip_mode')->orWhere('trip_mode', '!=', 'split_drop_pickup');
-                    })->where('start_time', '<', $endTime)
+                    })->where('vehicle_id', $vehicleId)
+                      ->where('start_time', '<', $endTime)
                       ->where('end_time', '>', $startTime);
                 });
             })
             ->first();
 
-        if ($conflict) {
+        if ($hardConflict) {
             throw \Illuminate\Validation\ValidationException::withMessages([
-                'vehicle_id' => 'Kendaraan ini sudah ditugaskan ke request lain (#REQ-' . $conflict->id . ') pada rentang waktu yang sama (' . \Carbon\Carbon::parse($conflict->start_time)->format('d/m/Y H:i') . ' - ' . \Carbon\Carbon::parse($conflict->end_time)->format('d/m/Y H:i') . '). Silakan pilih kendaraan lain atau sesuaikan jam keberangkatan.',
+                'vehicle_id' => 'Kendaraan ini sudah ditugaskan ke request lain (#REQ-' . $hardConflict->id . ') pada rentang waktu yang sama (' . \Carbon\Carbon::parse($hardConflict->start_time)->format('d/m/Y H:i') . ' - ' . \Carbon\Carbon::parse($hardConflict->end_time)->format('d/m/Y H:i') . '). Silakan pilih kendaraan lain atau sesuaikan jam keberangkatan.',
             ]);
+        }
+
+        // 2. Preempt tentative (unstarted) return/pickup vehicle on split_drop_pickup requests
+        $tentativeReturnConflicts = (clone $baseQuery)
+            ->where('trip_mode', 'split_drop_pickup')
+            ->where('return_vehicle_id', $vehicleId)
+            ->whereNull('return_checked_out_at')
+            ->whereNull('return_start_km')
+            ->whereNotNull('return_departure_time')
+            ->where('return_departure_time', '<', $endTime)
+            ->where('end_time', '>', $startTime)
+            ->get();
+
+        foreach ($tentativeReturnConflicts as $tentativeReq) {
+            $tentativeReq->update(['return_vehicle_id' => null]);
+
+            if ((int)$tentativeReq->vehicle_id !== $vehicleId) {
+                \App\Models\OperationalTrip::where('request_id', $tentativeReq->id)
+                    ->where('vehicle_id', $vehicleId)
+                    ->whereNull('start_km')
+                    ->whereNull('security_checked_out_at')
+                    ->delete();
+            }
+
+            $this->preemptionWarnings[] = "Kendaraan dialihkan dari jadwal jemput tentatif #REQ-{$tentativeReq->id}. Silakan atur kendaraan jemput pengganti lewat tombol 'Ubah Supir Jemput' bila diperlukan.";
         }
     }
 
