@@ -237,6 +237,8 @@ class AssignDriverAction
      */
     public function reassignReturnTrip(Request $request, int $newDriverId, ?int $newVehicleId = null, ?string $notes = null): Request
     {
+        $this->preemptionWarnings = [];
+
         if ($request->return_checked_out_at !== null) {
             throw new Exception("Sesi penjemputan sudah melakukan check-out keluar gerbang dan tidak dapat diubah supirnya.");
         }
@@ -364,15 +366,19 @@ class AssignDriverAction
                        ->orWhere('return_driver_id', $driverId);
             });
 
+        $depEndExpr = DB::connection()->getDriverName() === 'sqlite'
+            ? "COALESCE(departure_checked_in_at, datetime(start_time, '+3 hours')) > ?"
+            : "COALESCE(departure_checked_in_at, DATE_ADD(start_time, INTERVAL 3 HOUR)) > ?";
+
         // 1. Check hard conflicts: standby trips, split departure leg for this driver, or ALREADY-STARTED split return leg
-        $hardConflict = (clone $baseQuery)->where(function ($q) use ($driverId, $startTime, $endTime) {
-                $q->where(function ($sub) use ($driverId, $startTime, $endTime) {
+        $hardConflict = (clone $baseQuery)->where(function ($q) use ($driverId, $startTime, $endTime, $depEndExpr) {
+                $q->where(function ($sub) use ($driverId, $startTime, $endTime, $depEndExpr) {
                     $sub->where('trip_mode', 'split_drop_pickup')
-                        ->where(function ($legs) use ($driverId, $startTime, $endTime) {
-                            $legs->where(function ($dep) use ($driverId, $startTime, $endTime) {
+                        ->where(function ($legs) use ($driverId, $startTime, $endTime, $depEndExpr) {
+                            $legs->where(function ($dep) use ($driverId, $startTime, $endTime, $depEndExpr) {
                                 $dep->where('driver_id', $driverId)
                                     ->where('start_time', '<', $endTime)
-                                    ->whereRaw('COALESCE(departure_checked_in_at, DATE_ADD(start_time, INTERVAL 3 HOUR)) > ?', [$startTime->format('Y-m-d H:i:s')]);
+                                    ->whereRaw($depEndExpr, [$startTime->format('Y-m-d H:i:s')]);
                             })->orWhere(function ($ret) use ($driverId, $startTime, $endTime) {
                                 $ret->where('return_driver_id', $driverId)
                                     ->where(function ($started) {
@@ -451,14 +457,18 @@ class AssignDriverAction
                        ->orWhere('return_vehicle_id', $vehicleId);
             });
 
-        $hardConflict = (clone $baseQuery)->where(function ($q) use ($vehicleId, $startTime, $endTime) {
-                $q->where(function ($sub) use ($vehicleId, $startTime, $endTime) {
+        $depEndExpr = DB::connection()->getDriverName() === 'sqlite'
+            ? "COALESCE(departure_checked_in_at, datetime(start_time, '+3 hours')) > ?"
+            : "COALESCE(departure_checked_in_at, DATE_ADD(start_time, INTERVAL 3 HOUR)) > ?";
+
+        $hardConflict = (clone $baseQuery)->where(function ($q) use ($vehicleId, $startTime, $endTime, $depEndExpr) {
+                $q->where(function ($sub) use ($vehicleId, $startTime, $endTime, $depEndExpr) {
                     $sub->where('trip_mode', 'split_drop_pickup')
-                        ->where(function ($legs) use ($vehicleId, $startTime, $endTime) {
-                            $legs->where(function ($dep) use ($vehicleId, $startTime, $endTime) {
+                        ->where(function ($legs) use ($vehicleId, $startTime, $endTime, $depEndExpr) {
+                            $legs->where(function ($dep) use ($vehicleId, $startTime, $endTime, $depEndExpr) {
                                 $dep->where('vehicle_id', $vehicleId)
                                     ->where('start_time', '<', $endTime)
-                                    ->whereRaw('COALESCE(departure_checked_in_at, DATE_ADD(start_time, INTERVAL 3 HOUR)) > ?', [$startTime->format('Y-m-d H:i:s')]);
+                                    ->whereRaw($depEndExpr, [$startTime->format('Y-m-d H:i:s')]);
                             })->orWhere(function ($ret) use ($vehicleId, $startTime, $endTime) {
                                 $ret->where('return_vehicle_id', $vehicleId)
                                     ->where(function ($started) {
