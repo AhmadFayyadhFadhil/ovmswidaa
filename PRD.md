@@ -4,8 +4,8 @@
 ---
 
 > **Dokumen Kontinuitas Sistem, Arsitektur, Hak Akses, Riwayat Fitur, dan SOP Pengembangan**  
-> **Terakhir Diperbarui:** 16 November 2026  
-> **Target Branch Aktif:** `dev` (Local & Remote)
+> **Terakhir Diperbarui:** 15 Desember 2026  
+> **Target Branch Aktif:** `dev` (Local & Remote) — *Catatan: perubahan 15 Des 2026 diuji di `dev` sebelum merge ke `main`.*
 
 ---
 
@@ -23,16 +23,16 @@
 
 ---
 
-## 2. Status Repositori & Git Branching (per 16 November 2026)
+## 2. Status Repositori & Git Branching (per 15 Desember 2026)
 
 1. **Repositori Backend**: `AhmadFayyadhFadhil/ovmswidaa`
    * **Path Lokal**: `d:\ovmswida2`
-   * **Branch Aktif**: `dev` (Commit: `70fa3ad` - *feat: implement multi-request pooling, master qr, and auto-chaining km*)
+   * **Branch Aktif**: `dev` (Base sebelumnya: `b5cb0ed`; pembaruan terbaru: pre-submit slot availability check endpoint + tests)
    * **Aturan**: Seluruh modifikasi backend dimulai dan diuji di branch `dev`. Merge ke `main` hanya saat siap rilis produksi.
 2. **Repositori Frontend**: `AhmadFayyadhFadhil/ovmswidaafe`
    * **Path Lokal**: `D:\OVMS`
-   * **Branch Aktif**: `dev` (Commit: `1acc829` - *feat: add multi-request pooling UI, master QR, and auto-chained km support*)
-   * **Aturan**: Seluruh modifikasi UI/UX diuji via `npx tsc --noEmit` dan `npm run build` sebelum di-push ke remote `origin/dev`.
+   * **Branch Aktif**: `dev` (Base sebelumnya: `7f8ac4f`; pembaruan terbaru: `FullSlotWarningModal`, fix `TimeInput24` & itinerary layout, serta responsive audit lintas role)
+   * **Aturan**: Seluruh modifikasi UI/UX diuji via `npx tsc --noEmit` dan `npm run build` (termasuk update `dist/`) sebelum di-push ke remote `origin/dev`.
 
 ---
 
@@ -59,6 +59,7 @@
   * Mengisi rincian biaya rental eksternal (`third_party_cost`).
   * Memiliki modul **Buat Permohonan** dan **Permohonan Saya** langsung dari akun Koordinator.
   * Bypass validasi pengajuan H-1 (dapat mengajukan hari-H).
+  * **Merangkap Driver Operasional**: Terhitung sebagai bagian dari kapasitas driver aktif lapangan (role `Driver` + `Driver Coordinator`) selama status aktif, tidak *off-duty*, dan SIM berlaku.
   * Penerima notifikasi evaluasi/rating dari pemohon setelah perjalanan selesai.
 
 ### 4. Akun Bersama Pos Security Gerbang
@@ -141,6 +142,23 @@
    - GA/HRD Request List: Multi-select checkbox, Floating Action Bar, dan Modal Gabung Jadwal.
    - Driver Dashboard: Hero Card Rombongan, daftar penumpang pooled, Master QR, dan tombol Auto-Chain KM.
    - Security Dashboard: Banner Rombongan Perjalanan Gabungan dan tombol Konfirmasi Berangkat Rombongan.
+
+### E. Pembaruan Keandalan, Revisi Trial, & UX (Akhir November – 15 Desember 2026)
+1. **Return Pooling (Penjemputan Gabungan) & Pengingat KM Akhir 5 Menit**:
+   - Dukungan menggabungkan penjemputan (`POST /api/requests/pool-return`) untuk tiket berbeda via `AssignDriverAction::poolReturnTrips()`.
+   - Pengingat email otomatis jika kendaraan sudah check-in gerbang namun Driver belum input KM Akhir setelah 5 menit, disertai banner peringatan in-app di Portal Driver.
+2. **Hardening Keamanan & Anti-Race-Condition**:
+   - **Odometer Anomaly Guard (> 1.000 KM)**: Konfirmasi eksplisit (`force_confirm`) jika selisih KM melebihi 1.000 KM pada Driver & Security.
+   - **Pessimistic Locking & Split-Trip Conflict Isolation**: `lockForUpdate()` saat plotting driver/kendaraan; Sesi 2 (Jemput) yang belum checkout bersifat tentatif sehingga pengajuan/plotting baru diprioritaskan dan memunculkan toast pengingat penggantian supir jemput (`reassignReturnTrip`).
+   - **Admin Multi-Stage Approval**: Admin dapat menyetujui/menolak di semua tahapan alur.
+3. **Hasil Revisi Meeting Operasional (11 Desember 2026)**:
+   - Penyelarasan redaksional mode *Antar & Jemput Terpisah* di role Driver, filter role Security di Manajemen Pengguna Admin, penonaktifan auto-popup panduan saat login (akses manual lewat tombol `? Panduan`), penyempurnaan navbar mobile (`Topbar`), fungsionalitas filter rentang tanggal (Driver & Karyawan), serta kartu statistik clickable dengan hitungan akurat di halaman Permohonan Saya.
+4. **Pre-Submit Peringatan Jadwal Armada / Driver Penuh (15 Desember 2026)**:
+   - Endpoint `POST /api/requests/check-availability` (`TripAvailabilityGuardService::checkSlotAvailability()`) mengecek kapasitas real-time kendaraan internal & driver aktif (`Driver` + `Driver Coordinator` aktif & SIM valid) terhadap booking ter-plot maupun antrean `SUBMITTED`/`APPROVED_DEPARTMENT`/`WAITING_DRIVER` di rentang jam yang sama (mengecualikan `is_external`, menghitung rombongan `Car Pooling` sebagai 1 unit, dan memisahkan sesi `split_drop_pickup`).
+   - Di `createrequest` & modal tambah `admin/requests`: jika jadwal **aman** → lanjut modal konfirmasi biasa; jika jadwal **penuh** → muncul [FullSlotWarningModal](file:///D:/OVMS/src/components/ui/FullSlotWarningModal.tsx) (pesan jadwal penuh + konfirmasi tetap lanjut submit untuk disesuaikan Koordinator Driver).
+5. **Perbaikan Input Itinerary Terpotong & Audit Responsive Lintas Role (15 Desember 2026)**:
+   - Perbaikan [TimeInput24](file:///D:/OVMS/src/components/ui/TimeInput24.tsx) (`wrapperClassName` & `w-full min-w-0`) dan layout `Rincian Itinerary Per-Hari` di `createrequest` agar input jam tidak lagi menutupi/memotong input Tujuan.
+   - Perbaikan responsive grid & scrollable modal pada `admin/users` (`lg:col-span-7` / `lg:col-span-5`), `employee/myrequests` (`col-span-2 sm:col-span-3`), `admin/settings` (`overflow-x-auto` Master Data Purpose & Kota), `admin/vehicles`, `approver/requests`, dan `admin/requests`.
 
 ---
 

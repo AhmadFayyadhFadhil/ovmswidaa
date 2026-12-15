@@ -91,6 +91,7 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // ===== REQUEST ENDPOINTS =====
     Route::get('/requests', [RequestController::class, 'index']);
+    Route::post('/requests/check-availability', [RequestController::class, 'checkAvailability']);
     Route::post('/requests', [RequestController::class, 'store']);
     Route::get('/requests/{vehicleRequest}', [RequestController::class, 'show']);
     Route::put('/requests/{vehicleRequest}', [RequestController::class, 'update']);

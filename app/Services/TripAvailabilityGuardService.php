@@ -376,4 +376,325 @@ class TripAvailabilityGuardService
             return null;
         }
     }
+
+    /**
+     * Check internal vehicle & driver slot availability for a requested time window.
+     * Used as a pre-submit soft warning when internal fleet/drivers are fully booked or queued.
+     */
+    public static function checkSlotAvailability(string $startTimeStr, ?string $endTimeStr = null, array $itineraries = []): array
+    {
+        $start = \Carbon\Carbon::parse($startTimeStr);
+        $end = !empty($endTimeStr) ? \Carbon\Carbon::parse($endTimeStr) : $start->copy()->addHours(3);
+        if ($end->lte($start)) {
+            $end = $start->copy()->addHours(3);
+        }
+
+        // Build target windows: for multi-day itineraries check each day's session windows; otherwise primary [start, end]
+        $windows = [];
+        if (!empty($itineraries)) {
+            foreach ($itineraries as $it) {
+                if (!is_array($it) || empty($it['date'])) {
+                    continue;
+                }
+                $dateStr = \Carbon\Carbon::parse($it['date'])->toDateString();
+                $mTime = !empty($it['morning_time']) ? substr((string) $it['morning_time'], 0, 5) : '08:00';
+                $aTime = !empty($it['afternoon_time']) ? substr((string) $it['afternoon_time'], 0, 5) : null;
+
+                $mStart = \Carbon\Carbon::parse("{$dateStr} {$mTime}:00");
+                $windows[] = [
+                    'start' => $mStart,
+                    'end'   => $mStart->copy()->addHours(3),
+                    'label' => $mStart->format('d/m/Y H:i'),
+                ];
+
+                if ($aTime) {
+                    $aStart = \Carbon\Carbon::parse("{$dateStr} {$aTime}:00");
+                    $windows[] = [
+                        'start' => $aStart,
+                        'end'   => $aStart->copy()->addHours(3),
+                        'label' => $aStart->format('d/m/Y H:i'),
+                    ];
+                }
+            }
+        }
+
+        if (empty($windows)) {
+            $windows[] = [
+                'start' => $start,
+                'end'   => $end,
+                'label' => $start->format('d/m/Y H:i') . ' - ' . $end->format('H:i'),
+            ];
+        }
+
+        // 1. Active internal vehicle capacity (exclude Maintenance & Retired)
+        $inactiveVehicleStatuses = [
+            'maintenance', 'servis', 'perbaikan',
+            'retired', 'decommissioned', 'inactive', 'tidak aktif',
+        ];
+        $activeVehicleIds = Vehicle::all(['id', 'status'])
+            ->filter(fn ($v) => !in_array(strtolower(trim((string) $v->status)), $inactiveVehicleStatuses, true))
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->values()
+            ->toArray();
+        $totalVehicles = count($activeVehicleIds);
+
+        // 2. Active driver capacity (includes Driver & Driver Coordinator, active, not unavailable, valid SIM)
+        $minDate = collect($windows)->min(fn ($w) => $w['start']->toDateString());
+        $activeDriverIds = User::where('is_active', true)
+            ->whereHas('roles', function ($q) {
+                $q->whereIn(\Illuminate\Support\Facades\DB::raw('LOWER(name)'), ['driver', 'driver coordinator']);
+            })
+            ->where(function ($q) {
+                $q->whereNull('availability_status')
+                  ->orWhere(\Illuminate\Support\Facades\DB::raw('LOWER(availability_status)'), '!=', 'unavailable');
+            })
+            ->get(['id', 'sim_expiry_date'])
+            ->filter(function ($u) use ($minDate) {
+                if (empty($u->sim_expiry_date)) {
+                    return true;
+                }
+                return \Carbon\Carbon::parse($u->sim_expiry_date)->toDateString() >= $minDate;
+            })
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->values()
+            ->toArray();
+        $totalDrivers = count($activeDriverIds);
+
+        // 3. Preload active non-external requests once
+        $activeRequests = VehicleRequest::whereNotIn('status', [
+                RequestStatus::REJECTED->value,
+                RequestStatus::COMPLETED->value,
+                RequestStatus::CANCELLED->value,
+            ])
+            ->where(function ($q) {
+                $q->where('is_external', false)->orWhereNull('is_external');
+            })
+            ->with(['operationalTrips', 'itineraries'])
+            ->get();
+
+        $worstSnapshot = null;
+
+        foreach ($windows as $win) {
+            $snapshot = self::evaluateWindowAvailability(
+                $win['start'],
+                $win['end'],
+                $activeRequests,
+                $activeVehicleIds,
+                $activeDriverIds,
+                $totalVehicles,
+                $totalDrivers,
+                $win['label']
+            );
+
+            if ($worstSnapshot === null) {
+                $worstSnapshot = $snapshot;
+            } elseif ($snapshot['is_full'] && !$worstSnapshot['is_full']) {
+                $worstSnapshot = $snapshot;
+            } elseif ($snapshot['available_vehicles'] + $snapshot['available_drivers'] < $worstSnapshot['available_vehicles'] + $worstSnapshot['available_drivers']) {
+                $worstSnapshot = $snapshot;
+            }
+        }
+
+        return $worstSnapshot;
+    }
+
+    private static function evaluateWindowAvailability(
+        \Carbon\Carbon $winStart,
+        \Carbon\Carbon $winEnd,
+        $activeRequests,
+        array $activeVehicleIds,
+        array $activeDriverIds,
+        int $totalVehicles,
+        int $totalDrivers,
+        string $windowLabel
+    ): array {
+        $busyVehicleIds = [];
+        $busyDriverIds = [];
+        $pendingCount = 0;
+        $countedPendingPools = [];
+        $conflictingRequests = 0;
+
+        foreach ($activeRequests as $req) {
+            if (!$req->start_time) {
+                continue;
+            }
+
+            $reqStart = \Carbon\Carbon::parse($req->start_time);
+            $reqEnd = $req->end_time
+                ? \Carbon\Carbon::parse($req->end_time)
+                : $reqStart->copy()->addHours((int) ($req->estimated_duration ?: 3));
+            if ($reqEnd->lte($reqStart)) {
+                $reqEnd = $reqStart->copy()->addHours(3);
+            }
+
+            $matchedThisRequest = false;
+
+            // Multi-day request with itineraries: check each itinerary date's session
+            if ($req->itineraries && $req->itineraries->isNotEmpty()) {
+                foreach ($req->itineraries as $it) {
+                    if ($it->is_external || !$it->date) {
+                        continue;
+                    }
+                    $itDate = \Carbon\Carbon::parse($it->date)->toDateString();
+                    $mTime = !empty($it->morning_time) ? substr((string) $it->morning_time, 0, 5) : '08:00';
+                    $mStart = \Carbon\Carbon::parse("{$itDate} {$mTime}:00");
+                    $mEnd = $mStart->copy()->addHours(3);
+
+                    $aOverlaps = false;
+                    if (!empty($it->afternoon_time)) {
+                        $aTime = substr((string) $it->afternoon_time, 0, 5);
+                        $aStart = \Carbon\Carbon::parse("{$itDate} {$aTime}:00");
+                        $aEnd = $aStart->copy()->addHours(3);
+                        $aOverlaps = $aStart->lt($winEnd) && $aEnd->gt($winStart);
+                    }
+
+                    $mOverlaps = $mStart->lt($winEnd) && $mEnd->gt($winStart);
+                    if (!$mOverlaps && !$aOverlaps) {
+                        continue;
+                    }
+
+                    $matchedThisRequest = true;
+                    $vId = $it->vehicle_id ?: $req->vehicle_id;
+                    $dId = $it->driver_id ?: $req->driver_id;
+                    if ($vId) {
+                        $busyVehicleIds[(int) $vId] = true;
+                    }
+                    if ($dId) {
+                        $busyDriverIds[(int) $dId] = true;
+                    }
+                    if (!$vId && !$dId) {
+                        $pendingCount++;
+                    }
+                }
+
+                if ($matchedThisRequest) {
+                    $conflictingRequests++;
+                }
+                continue;
+            }
+
+            // Split trip: check departure & return legs separately
+            if ($req->trip_mode === 'split_drop_pickup') {
+                $depEnd = $req->departure_checked_in_at
+                    ? \Carbon\Carbon::parse($req->departure_checked_in_at)
+                    : $reqStart->copy()->addHours(3);
+                $depOverlaps = $reqStart->lt($winEnd) && $depEnd->gt($winStart);
+
+                if ($depOverlaps) {
+                    $matchedThisRequest = true;
+                    if ($req->vehicle_id) {
+                        $busyVehicleIds[(int) $req->vehicle_id] = true;
+                    }
+                    if ($req->driver_id) {
+                        $busyDriverIds[(int) $req->driver_id] = true;
+                    }
+                }
+
+                if ($req->return_departure_time) {
+                    $retStart = \Carbon\Carbon::parse($req->return_departure_time);
+                    $retOverlaps = $retStart->lt($winEnd) && $reqEnd->gt($winStart);
+                    if ($retOverlaps) {
+                        $matchedThisRequest = true;
+                        $retVeh = $req->return_vehicle_id ?: $req->vehicle_id;
+                        $retDrv = $req->return_driver_id ?: $req->driver_id;
+                        if ($retVeh) {
+                            $busyVehicleIds[(int) $retVeh] = true;
+                        }
+                        if ($retDrv) {
+                            $busyDriverIds[(int) $retDrv] = true;
+                        }
+                    }
+                }
+
+                if ($matchedThisRequest) {
+                    $conflictingRequests++;
+                }
+                continue;
+            }
+
+            // Standard / pooled / standby request
+            if ($reqStart->lt($winEnd) && $reqEnd->gt($winStart)) {
+                $conflictingRequests++;
+                $hasSpecificAssignment = false;
+
+                if ($req->vehicle_id) {
+                    $busyVehicleIds[(int) $req->vehicle_id] = true;
+                    $hasSpecificAssignment = true;
+                }
+                if ($req->driver_id) {
+                    $busyDriverIds[(int) $req->driver_id] = true;
+                    $hasSpecificAssignment = true;
+                }
+
+                if ($req->operationalTrips && $req->operationalTrips->isNotEmpty()) {
+                    foreach ($req->operationalTrips as $trip) {
+                        if ($trip->status === 'cancelled') {
+                            continue;
+                        }
+                        $tStart = $trip->start_datetime ? \Carbon\Carbon::parse($trip->start_datetime) : $reqStart;
+                        $tEnd = $trip->end_datetime ? \Carbon\Carbon::parse($trip->end_datetime) : $reqEnd;
+                        if ($tStart->lt($winEnd) && $tEnd->gt($winStart)) {
+                            if ($trip->vehicle_id) {
+                                $busyVehicleIds[(int) $trip->vehicle_id] = true;
+                                $hasSpecificAssignment = true;
+                            }
+                            if ($trip->driver_id) {
+                                $busyDriverIds[(int) $trip->driver_id] = true;
+                                $hasSpecificAssignment = true;
+                            }
+                        }
+                    }
+                }
+
+                if (!$hasSpecificAssignment) {
+                    $poolKey = $req->pool_group_id ?: ('req_' . $req->id);
+                    if (!isset($countedPendingPools[$poolKey])) {
+                        $countedPendingPools[$poolKey] = true;
+                        $pendingCount++;
+                    }
+                }
+            }
+        }
+
+        $usedAssignedVehicles = count(array_intersect(array_keys($busyVehicleIds), $activeVehicleIds));
+        $usedAssignedDrivers = count(array_intersect(array_keys($busyDriverIds), $activeDriverIds));
+
+        $usedVehicles = min($totalVehicles, $usedAssignedVehicles + $pendingCount);
+        $usedDrivers = min($totalDrivers, $usedAssignedDrivers + $pendingCount);
+
+        $availableVehicles = max(0, $totalVehicles - ($usedAssignedVehicles + $pendingCount));
+        $availableDrivers = max(0, $totalDrivers - ($usedAssignedDrivers + $pendingCount));
+
+        $vehicleFull = ($totalVehicles === 0) || ($availableVehicles === 0);
+        $driverFull = ($totalDrivers === 0) || ($availableDrivers === 0);
+        $isFull = $vehicleFull || $driverFull;
+
+        $resourceLabel = match (true) {
+            $vehicleFull && $driverFull => 'kendaraan dan driver operasional',
+            $vehicleFull                => 'kendaraan operasional',
+            $driverFull                 => 'driver operasional',
+            default                     => 'armada operasional',
+        };
+
+        $message = $isFull
+            ? "Maaf, untuk sesi jam yang dipilih {$resourceLabel} sudah penuh atau sudah terbooking pada jadwal tersebut ({$windowLabel}). Apakah Anda tetap ingin melanjutkan submit? (Nanti jadwal akan disesuaikan / diatur kembali oleh Koordinator Driver)."
+            : "Armada & driver operasional tersedia untuk jadwal tersebut.";
+
+        return [
+            'is_full'                    => $isFull,
+            'vehicle_full'               => $vehicleFull,
+            'driver_full'                => $driverFull,
+            'total_vehicles'             => $totalVehicles,
+            'used_vehicles'              => $usedVehicles,
+            'available_vehicles'         => $availableVehicles,
+            'total_drivers'              => $totalDrivers,
+            'used_drivers'               => $usedDrivers,
+            'available_drivers'          => $availableDrivers,
+            'conflicting_requests_count' => $conflictingRequests,
+            'window_label'               => $windowLabel,
+            'message'                    => $message,
+        ];
+    }
 }
