@@ -1644,6 +1644,36 @@ class RequestController extends Controller
     }
 
     /**
+     * Check internal vehicle & driver availability for a requested time slot (pre-submit warning).
+     */
+    public function checkAvailability(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'start_time'  => 'required|date',
+            'end_time'    => 'nullable|date',
+            'itineraries' => 'nullable|array',
+        ]);
+
+        try {
+            $result = \App\Services\TripAvailabilityGuardService::checkSlotAvailability(
+                $validated['start_time'],
+                $validated['end_time'] ?? null,
+                $validated['itineraries'] ?? []
+            );
+
+            return response()->json([
+                'status' => 'success',
+                'data'   => $result,
+            ], 200);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Gagal memeriksa ketersediaan armada: ' . $e->getMessage(),
+            ], 422);
+        }
+    }
+
+    /**
      * Pool return penjemputan across multiple requests.
      */
     public function poolReturn(Request $request, AssignDriverAction $action): JsonResponse
