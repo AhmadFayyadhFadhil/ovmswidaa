@@ -268,6 +268,7 @@ class RequestController extends Controller
 
         $vehicleRequest->load([
             'user',
+            'department',
             'approvals.approver',
             'operationalTrip.vehicle',
             'operationalTrip.driver',

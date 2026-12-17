@@ -103,7 +103,19 @@ class RequestResource extends JsonResource
             }
         }
 
+        $statusStr = $this->status instanceof \BackedEnum ? $this->status->value : (string) ($this->status ?? 'submitted');
+        $deptHead = null;
+        if ($statusStr === RequestStatus::SUBMITTED->value) {
+            $deptHead = rescue(fn () => \App\Models\User::findDepartmentHeadFor(
+                $this->department_id ?? $this->user?->department_id,
+                $this->department?->name,
+                $this->user_id
+            ), null, false);
+        }
+
         return [
+            'dept_head_name'          => $deptHead?->name,
+            'dept_head_phone'         => $deptHead?->phone,
             'is_pooled'               => (bool)$this->is_pooled,
             'pool_group_id'           => $this->pool_group_id,
             'master_pool_qr'          => $this->master_pool_qr,
