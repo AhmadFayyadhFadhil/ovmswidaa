@@ -85,8 +85,20 @@ class LoginThrottleTest extends TestCase
         ]);
         $kadep->assignRole('Approver');
 
+        $satpam = User::updateOrCreate(
+            ['nik' => 'satpam'],
+            [
+                'name'          => 'Pos Keamanan Gerbang',
+                'email'         => 'security@widatra.com',
+                'password'      => Hash::make('secret123'),
+                'department_id' => $dept?->id,
+                'is_active'     => true,
+            ]
+        );
+        $satpam->syncRoles(['Security']);
+
         // Verify each exempted account can exceed the old 5/min and general 20/min thresholds cleanly
-        foreach (['0394', '73333', '0879', 'GATEAM', 'gateam@widatra.com', '1430', '9901'] as $loginId) {
+        foreach (['0394', '73333', '0879', 'GATEAM', 'gateam@widatra.com', '1430', '9901', 'satpam', 'security', 'sec001', 'security@widatra.com'] as $loginId) {
             for ($i = 0; $i < 25; $i++) {
                 $res = $this->postJson('/api/login', [
                     'nik'      => $loginId,
