@@ -296,16 +296,18 @@ class User extends Authenticatable
                 'Approver', 'approver',
                 'Driver', 'driver',
                 'Driver Coordinator', 'driver coordinator', 'coordinator',
+                'Security', 'security',
                 'GA', 'ga',
                 'Admin', 'admin',
             ])
-            || in_array($nik, ['0394', '73333', '0879', '1430', 'gateam'], true)
+            || in_array($nik, ['0394', '73333', '0879', '1430', 'gateam', 'satpam', 'sec001'], true)
             || in_array($email, [
                 'winaryo@widatra.com',
                 'resepsionis@widatra.com',
                 'denny@widatra.com',
                 'melody@widatra.com',
                 'gateam@widatra.com',
+                'security@widatra.com',
             ], true)
             || str_contains($email, 'gateam')
             || str_contains($email, 'melodi')

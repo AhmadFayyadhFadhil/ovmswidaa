@@ -53,6 +53,9 @@ class AppServiceProvider extends ServiceProvider
                     ->orWhere('email', $loginInput)
                     ->orWhereRaw('LOWER(nik) = ?', [$normalized])
                     ->orWhereRaw('LOWER(email) = ?', [$normalized])
+                    ->when(in_array($normalized, ['satpam', 'security', 'sec001'], true), function ($q) {
+                        $q->orWhere('nik', 'satpam')->orWhere('email', 'security@widatra.com');
+                    })
                     ->first();
 
                 if ($user && $user->canBypassLoginThrottle()) {
