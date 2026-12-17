@@ -141,6 +141,82 @@ class User extends Authenticatable
         return $this->department_id ? [$this->department_id] : [];
     }
 
+    /**
+     * Find the active Department Head / Approver user for a request's department.
+     * Uses a per-signature in-memory cache so collection serialization avoids N+1 queries.
+     */
+    public static function findDepartmentHeadFor(?int $deptId, ?string $deptName = null, ?int $excludeUserId = null): ?self
+    {
+        static $cachedSignature = null;
+        static $approverCandidates = null;
+
+        $sig = self::where('is_active', true)->count() . '|' . (string) self::max('updated_at');
+        if ($cachedSignature !== $sig || $approverCandidates === null) {
+            $approverCandidates = self::with(['roles:id,name', 'department:id,name'])
+                ->where('is_active', true)
+                ->where(function ($q) {
+                    $q->where('is_department_head', true)
+                      ->orWhereHas('roles', function ($rq) {
+                          $rq->whereIn(\Illuminate\Support\Facades\DB::raw('LOWER(name)'), ['approver', 'manager']);
+                      });
+                })
+                ->get(['id', 'name', 'email', 'phone', 'department_id', 'is_department_head']);
+            $cachedSignature = $sig;
+        }
+
+        if ($approverCandidates->isEmpty()) {
+            return null;
+        }
+
+        $targetDeptId = $deptId;
+        $targetDeptName = $deptName ? strtolower(trim($deptName)) : '';
+
+        // For Outsource / Tamu requests, the initial approver is HRD & GA Head
+        if ($targetDeptName !== '' && (str_contains($targetDeptName, 'outsource') || str_contains($targetDeptName, 'tamu'))) {
+            $hrGaMatch = $approverCandidates
+                ->sortByDesc(fn ($u) => ($u->id !== $excludeUserId ? 10 : 0) + ($u->is_department_head ? 5 : 0))
+                ->first(function ($u) {
+                    $dName = strtolower((string) ($u->department?->name ?? ''));
+                    return in_array($dName, ['hrd & ga', 'hrd&ga', 'hrd', 'ga', 'hr&ga'], true);
+                });
+            if ($hrGaMatch) {
+                return $hrGaMatch;
+            }
+        }
+
+        $matchDept = function ($u) use ($targetDeptId, $targetDeptName) {
+            if ($targetDeptId && (int) $u->department_id === (int) $targetDeptId) {
+                return true;
+            }
+            if ($targetDeptName !== '' && strtolower(trim((string) ($u->department?->name ?? ''))) === $targetDeptName) {
+                return true;
+            }
+            return false;
+        };
+
+        $deptMatches = $approverCandidates->filter($matchDept);
+        if ($deptMatches->isEmpty()) {
+            return null;
+        }
+
+        // Priority: (not requester) > is_department_head > approver/manager role
+        return $deptMatches
+            ->sortByDesc(function ($u) use ($excludeUserId) {
+                $score = 0;
+                if (!$excludeUserId || (int) $u->id !== (int) $excludeUserId) {
+                    $score += 100;
+                }
+                if ($u->is_department_head) {
+                    $score += 50;
+                }
+                if (!empty($u->phone)) {
+                    $score += 10;
+                }
+                return $score;
+            })
+            ->first();
+    }
+
     public function hasRoleDirect(string|array $roles): bool
     {
         $roles = is_array($roles) ? $roles : [$roles];

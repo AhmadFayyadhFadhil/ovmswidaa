@@ -236,39 +236,16 @@ class EmailNotificationService
         }
 
         // B. Send Notification to Approver (Department Head)
-        $approver = null;
         $deptId = $request->department_id ?? ($requester ? $requester->department_id : null);
-        
-        if ($deptId) {
-            $approver = User::where('department_id', $deptId)
-                ->where('is_department_head', true)
-                ->first();
+        $deptName = $request->department?->name;
+        $approver = User::findDepartmentHeadFor($deptId ? (int) $deptId : null, $deptName, $requester?->id);
 
-            if (!$approver) {
-                $approver = User::where('department_id', $deptId)
-                    ->whereHas('roles', function ($q) {
-                        $q->whereIn('name', ['approver', 'Approver', 'manager', 'Manager']);
-                    })->first();
-            }
-        }
-
-        if (!$approver && $request->department) {
-            $deptName = $request->department->name;
-            $approver = User::whereHas('department', function ($dq) use ($deptName) {
-                $dq->where('name', $deptName);
-            })->where(function ($uq) {
-                $uq->where('is_department_head', true)
-                   ->orWhereHas('roles', function ($rq) {
-                       $rq->whereIn('name', ['approver', 'Approver', 'manager', 'Manager']);
-                   });
-            })->first();
-        }
-
-        // Fallback: any user with role 'approver' or 'Approver'
+        // Fallback: any active user with role 'approver'
         if (!$approver) {
-            $approver = User::whereHas('roles', function ($q) {
-                $q->whereIn('name', ['approver', 'Approver']);
-            })->first();
+            $approver = User::where('is_active', true)
+                ->whereHas('roles', function ($q) {
+                    $q->whereIn('name', ['approver', 'Approver']);
+                })->first();
         }
 
         if ($approver && $approver->email && $approver->id !== ($requester->id ?? null)) {
