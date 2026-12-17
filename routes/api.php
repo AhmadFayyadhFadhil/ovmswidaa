@@ -12,7 +12,7 @@ use App\Http\Controllers\Api\SecurityController;
 use App\Http\Controllers\Api\SecurityGuardController;
 
 // ===== AUTH ENDPOINTS (public) =====
-Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:5,1');
+Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:login');
 Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:3,1');
 Route::post('/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:3,1');
 Route::post('/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:3,1');
