@@ -12,14 +12,7 @@ class CreateRequestAction
     public function execute(array $data): Request
     {
         $authUser = auth()->user();
-        $authEmail = strtolower($authUser->email ?? '');
-        $isPrivileged = $authUser && (
-            $authUser->hasRoleDirect(['GA', 'ga', 'Admin', 'admin', 'Driver Coordinator', 'driver coordinator', 'coordinator']) 
-            || $authUser->isHrGaHead()
-            || str_contains($authEmail, 'gateam')
-            || str_contains($authEmail, 'melodi')
-            || str_contains($authEmail, 'winaryo')
-        );
+        $isPrivileged = $authUser && $authUser->canBypassRequestLimits();
 
         // Check daily request quota limit (exempt privileged users: Admin, GA, Coordinator)
         $maxRequests = (int) \App\Models\Setting::getValue('max_requests_per_day', 10);

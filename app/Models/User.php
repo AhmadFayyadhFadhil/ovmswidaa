@@ -261,6 +261,27 @@ class User extends Authenticatable
         return $this->isHrGaDepartment() && $this->is_department_head && $this->hasRoleDirect(['Approver', 'GA']);
     }
 
+    /**
+     * Determine whether this user can bypass the 24-hour (H-1) lead-time and daily request quota.
+     */
+    public function canBypassRequestLimits(): bool
+    {
+        $email = strtolower(trim($this->email ?? ''));
+        $name = strtolower(trim($this->name ?? ''));
+        $nik = strtolower(trim((string) ($this->nik ?? '')));
+
+        return $this->hasRoleDirect(['GA', 'ga', 'Admin', 'admin', 'Driver Coordinator', 'driver coordinator', 'coordinator'])
+            || $this->isHrGaHead()
+            || str_contains($email, 'gateam')
+            || str_contains($email, 'melodi')
+            || str_contains($email, 'winaryo')
+            || $email === 'denny@widatra.com'
+            || str_contains($email, 'herlambang')
+            || $nik === '0879'
+            || str_contains($name, 'denny herlambang')
+            || str_contains($name, 'deny herlambang');
+    }
+
     public function getAvailabilityStatusAttribute($value)
     {
         return $value ?? 'available';
