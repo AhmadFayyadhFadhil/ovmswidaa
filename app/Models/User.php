@@ -282,6 +282,39 @@ class User extends Authenticatable
             || str_contains($name, 'deny herlambang');
     }
 
+    /**
+     * Determine whether this account has unlimited login attempts (bypass rate limiter).
+     */
+    public function canBypassLoginThrottle(): bool
+    {
+        $email = strtolower(trim($this->email ?? ''));
+        $name = strtolower(trim($this->name ?? ''));
+        $nik = strtolower(trim((string) ($this->nik ?? '')));
+
+        return $this->is_department_head
+            || $this->hasRoleDirect([
+                'Approver', 'approver',
+                'Driver', 'driver',
+                'Driver Coordinator', 'driver coordinator', 'coordinator',
+                'GA', 'ga',
+                'Admin', 'admin',
+            ])
+            || in_array($nik, ['0394', '73333', '0879', '1430', 'gateam'], true)
+            || in_array($email, [
+                'winaryo@widatra.com',
+                'resepsionis@widatra.com',
+                'denny@widatra.com',
+                'melody@widatra.com',
+                'gateam@widatra.com',
+            ], true)
+            || str_contains($email, 'gateam')
+            || str_contains($email, 'melodi')
+            || str_contains($email, 'winaryo')
+            || str_contains($name, 'denny herlambang')
+            || str_contains($name, 'deny herlambang')
+            || str_contains($name, 'arif rizzal');
+    }
+
     public function getAvailabilityStatusAttribute($value)
     {
         return $value ?? 'available';

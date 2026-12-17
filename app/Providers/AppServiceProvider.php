@@ -3,6 +3,7 @@
 namespace App\Providers;
 
 use App\Models\Request;
+use App\Models\User;
 use App\Models\Vehicle;
 use App\Models\Assignment;
 use App\Observers\RequestObserver;
@@ -33,9 +34,42 @@ class AppServiceProvider extends ServiceProvider
         Vehicle::observe(VehicleObserver::class);
         Assignment::observe(AssignmentObserver::class);
 
-        // Register the global 'api' rate limiter
+        // Register the global 'api' rate limiter (login uses dedicated 'login' limiter)
         RateLimiter::for('api', function (HttpRequest $request) {
+            if ($request->is('api/login')) {
+                return Limit::none();
+            }
+
             return Limit::perMinute(60)->by($request->user()?->id ?: $request->ip());
+        });
+
+        // Dedicated login rate limiter: unlimited for VIP/Drivers/Kadep, 20/min per NIK+IP for general employees
+        RateLimiter::for('login', function (HttpRequest $request) {
+            $loginInput = trim((string) $request->input('nik', ''));
+            $normalized = strtolower($loginInput);
+
+            if ($loginInput !== '') {
+                $user = User::where('nik', $loginInput)
+                    ->orWhere('email', $loginInput)
+                    ->orWhereRaw('LOWER(nik) = ?', [$normalized])
+                    ->orWhereRaw('LOWER(email) = ?', [$normalized])
+                    ->first();
+
+                if ($user && $user->canBypassLoginThrottle()) {
+                    return Limit::none();
+                }
+            }
+
+            $key = $normalized !== '' ? $normalized : 'anonymous';
+
+            return Limit::perMinute(20)
+                ->by('login:' . $key . '|' . $request->ip())
+                ->response(function (HttpRequest $req, array $headers) {
+                    return response()->json([
+                        'status'  => 'error',
+                        'message' => 'Terlalu banyak percobaan login. Silakan tunggu 1 menit lalu coba kembali.',
+                    ], 429, $headers);
+                });
         });
     }
 }
