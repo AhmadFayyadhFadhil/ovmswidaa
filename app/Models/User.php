@@ -270,7 +270,15 @@ class User extends Authenticatable
         $name = strtolower(trim($this->name ?? ''));
         $nik = strtolower(trim((string) ($this->nik ?? '')));
 
-        return $this->hasRoleDirect(['GA', 'ga', 'Admin', 'admin', 'Driver Coordinator', 'driver coordinator', 'coordinator'])
+        return $this->is_department_head
+            || $this->hasRoleDirect([
+                'GA', 'ga',
+                'Admin', 'admin',
+                'Driver Coordinator', 'driver coordinator', 'coordinator',
+                'Driver', 'driver',
+                'Approver', 'approver',
+                'Security', 'security',
+            ])
             || $this->isHrGaHead()
             || str_contains($email, 'gateam')
             || str_contains($email, 'melodi')
