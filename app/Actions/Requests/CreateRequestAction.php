@@ -9,6 +9,131 @@ use Illuminate\Support\Facades\DB;
 
 class CreateRequestAction
 {
+    /**
+     * Validate intra-request duplicate names and active time-window overlaps for passengers.
+     * Allows the same passenger on different non-overlapping hours in the same day (e.g. morning & afternoon).
+     */
+    public static function validatePassengerConflicts(
+        array $passengers,
+        string $startTimeStr,
+        ?string $endTimeStr = null,
+        ?int $excludeRequestId = null,
+        ?int $estimatedDuration = null
+    ): void {
+        $newStart = \Carbon\Carbon::parse($startTimeStr);
+        $newEnd = !empty($endTimeStr)
+            ? \Carbon\Carbon::parse($endTimeStr)
+            : $newStart->copy()->addHours(max(1, (int) ($estimatedDuration ?: 3)));
+        if ($newEnd->lte($newStart)) {
+            $newEnd = $newStart->copy()->addHours(3);
+        }
+
+        $activeStatuses = [
+            RequestStatus::SUBMITTED->value,
+            RequestStatus::APPROVED_DEPARTMENT->value,
+            RequestStatus::ASSIGNED_BY_GA->value,
+            RequestStatus::APPROVED_HRD->value,
+            RequestStatus::APPROVED_HRD_GA->value,
+            RequestStatus::WAITING_DRIVER->value,
+            RequestStatus::DRIVER_ASSIGNED->value,
+            RequestStatus::ON_GOING->value,
+        ];
+
+        $seenNames = [];
+        foreach ($passengers as $passengerData) {
+            if (!is_array($passengerData) || empty($passengerData['name'])) {
+                continue;
+            }
+
+            $name = trim((string) $passengerData['name']);
+            $lowerName = strtolower($name);
+
+            // Allow logistics/document delivery without physical passenger conflict
+            if (str_contains($lowerName, 'tanpa penumpang')) {
+                continue;
+            }
+
+            if (in_array($lowerName, $seenNames, true)) {
+                throw new \Exception("Nama penumpang '{$name}' tidak boleh diduplikasi dalam satu pengajuan.");
+            }
+            $seenNames[] = $lowerName;
+
+            $candidateRows = Passenger::whereRaw('LOWER(TRIM(name)) = ?', [$lowerName])
+                ->whereHas('request', function ($q) use ($activeStatuses, $excludeRequestId) {
+                    if ($excludeRequestId !== null) {
+                        $q->where('id', '!=', $excludeRequestId);
+                    }
+                    $q->whereIn('status', $activeStatuses);
+                })
+                ->with(['request.itineraries'])
+                ->get();
+
+            foreach ($candidateRows as $row) {
+                $existingReq = $row->request;
+                if (!$existingReq || !$existingReq->start_time) {
+                    continue;
+                }
+
+                $overlapLabel = self::findOverlappingWindowLabel($existingReq, $newStart, $newEnd);
+                if ($overlapLabel !== null) {
+                    throw new \Exception(
+                        "Penumpang '{$name}' sudah terdaftar pada perjalanan lain (#REQ-{$existingReq->id}) di jam yang bertabrakan ({$overlapLabel}). Silakan pilih jam lain atau penumpang lain."
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * Return a human-readable time window label if the existing request overlaps [$newStart, $newEnd].
+     */
+    private static function findOverlappingWindowLabel(Request $existingReq, \Carbon\Carbon $newStart, \Carbon\Carbon $newEnd): ?string
+    {
+        if ($existingReq->itineraries && $existingReq->itineraries->isNotEmpty()) {
+            foreach ($existingReq->itineraries as $it) {
+                if (!$it->date || $it->status === 'completed') {
+                    continue;
+                }
+                $itDate = \Carbon\Carbon::parse($it->date)->toDateString();
+
+                $mTime = !empty($it->morning_time) ? substr((string) $it->morning_time, 0, 5) : '08:00';
+                $mStart = \Carbon\Carbon::parse("{$itDate} {$mTime}:00");
+                $mEnd = $mStart->copy()->addHours(3);
+                if ($it->morning_status !== 'completed' && $mStart->lt($newEnd) && $mEnd->gt($newStart)) {
+                    return $mStart->format('d/m/Y H:i') . ' - ' . $mEnd->format('H:i') . ' WIB';
+                }
+
+                if (!empty($it->afternoon_time)) {
+                    $aTime = substr((string) $it->afternoon_time, 0, 5);
+                    $aStart = \Carbon\Carbon::parse("{$itDate} {$aTime}:00");
+                    $aEnd = $aStart->copy()->addHours(3);
+                    if ($it->afternoon_status !== 'completed' && $aStart->lt($newEnd) && $aEnd->gt($newStart)) {
+                        return $aStart->format('d/m/Y H:i') . ' - ' . $aEnd->format('H:i') . ' WIB';
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        $reqStart = \Carbon\Carbon::parse($existingReq->start_time);
+        $reqEnd = $existingReq->end_time
+            ? \Carbon\Carbon::parse($existingReq->end_time)
+            : $reqStart->copy()->addHours(max(1, (int) ($existingReq->estimated_duration ?: 3)));
+        if ($reqEnd->lte($reqStart)) {
+            $reqEnd = $reqStart->copy()->addHours(3);
+        }
+
+        if ($reqStart->lt($newEnd) && $reqEnd->gt($newStart)) {
+            $endFormatted = $reqStart->toDateString() === $reqEnd->toDateString()
+                ? $reqEnd->format('H:i')
+                : $reqEnd->format('d/m/Y H:i');
+            return $reqStart->format('d/m/Y H:i') . ' - ' . $endFormatted . ' WIB';
+        }
+
+        return null;
+    }
+
     public function execute(array $data): Request
     {
         $authUser = auth()->user();
@@ -35,47 +160,20 @@ class CreateRequestAction
             throw new \Exception("Pengajuan gagal. Kuota maksimal request untuk tanggal {$date} telah penuh ({$maxRequests} request).");
         }
 
-        // Validate passenger same-day availability and duplicates
+        // Validate passenger time-overlap availability and intra-request duplicates
         if (!empty($data['passengers'])) {
-            if (is_string($data['passengers'])) {
-                $data['passengers'] = json_decode($data['passengers'], true) ?: [];
-            }
-            $seenNames = [];
-            foreach ($data['passengers'] as $passengerData) {
-                if (!is_array($passengerData) || empty($passengerData['name'])) continue;
-                
-                $name = trim($passengerData['name']);
-                $lowerName = strtolower($name);
+            $passengersInput = is_string($data['passengers'])
+                ? (json_decode($data['passengers'], true) ?: [])
+                : $data['passengers'];
 
-                // Allow logistics/document delivery without physical passenger conflict
-                if (str_contains($lowerName, 'tanpa penumpang')) {
-                    continue;
-                }
-
-                if (in_array($lowerName, $seenNames, true)) {
-                    throw new \Exception("Nama penumpang '{$name}' tidak boleh diduplikasi dalam satu pengajuan.");
-                }
-                $seenNames[] = $lowerName;
-                
-                $hasConflict = Passenger::where('name', $name)
-                    ->whereHas('request', function ($q) use ($date) {
-                        $q->whereDate('start_time', $date)
-                          ->whereIn('status', [
-                              RequestStatus::SUBMITTED->value,
-                              RequestStatus::APPROVED_DEPARTMENT->value,
-                              RequestStatus::ASSIGNED_BY_GA->value,
-                              RequestStatus::APPROVED_HRD->value,
-                              RequestStatus::APPROVED_HRD_GA->value,
-                              RequestStatus::WAITING_DRIVER->value,
-                              RequestStatus::DRIVER_ASSIGNED->value,
-                              RequestStatus::ON_GOING->value,
-                          ]);
-                    })
-                    ->exists();
-                
-                if ($hasConflict) {
-                    throw new \Exception("Penumpang '{$name}' sudah terdaftar pada perjalanan lain pada tanggal tersebut. Silakan pilih penumpang lain yang tidak memiliki jadwal perjalanan.");
-                }
+            if (is_array($passengersInput)) {
+                self::validatePassengerConflicts(
+                    $passengersInput,
+                    $data['start_time'],
+                    $data['end_time'] ?? null,
+                    null,
+                    isset($data['estimated_duration']) ? (int) $data['estimated_duration'] : null
+                );
             }
         }
 

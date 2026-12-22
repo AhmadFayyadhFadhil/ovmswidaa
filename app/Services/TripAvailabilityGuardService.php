@@ -462,17 +462,18 @@ class TripAvailabilityGuardService
             ->toArray();
         $totalDrivers = count($activeDriverIds);
 
-        // 3. Preload active non-external requests once
-        $activeRequests = VehicleRequest::whereNotIn('status', [
+        // 3. Preload active requests once (internal for capacity, all active for scheduled hours preview)
+        $allActiveRequests = VehicleRequest::whereNotIn('status', [
                 RequestStatus::REJECTED->value,
                 RequestStatus::COMPLETED->value,
                 RequestStatus::CANCELLED->value,
             ])
-            ->where(function ($q) {
-                $q->where('is_external', false)->orWhereNull('is_external');
-            })
-            ->with(['operationalTrips', 'itineraries'])
+            ->with(['operationalTrips', 'itineraries', 'driver', 'vehicle', 'department', 'returnDriver', 'returnVehicle'])
             ->get();
+
+        $activeRequests = $allActiveRequests->filter(
+            fn ($q) => !$q->is_external
+        );
 
         $worstSnapshot = null;
 
@@ -497,7 +498,159 @@ class TripAvailabilityGuardService
             }
         }
 
+        $targetDates = collect($windows)
+            ->flatMap(fn ($w) => [$w['start']->toDateString(), $w['end']->toDateString()])
+            ->unique()
+            ->values()
+            ->toArray();
+
+        $worstSnapshot['scheduled_requests'] = self::collectScheduledRequestsForDates($allActiveRequests, $targetDates);
+
         return $worstSnapshot;
+    }
+
+    /**
+     * Collect scheduled/active request hour summaries intersecting the given target dates.
+     */
+    private static function collectScheduledRequestsForDates($requests, array $targetDates): array
+    {
+        if (empty($targetDates)) {
+            return [];
+        }
+
+        $items = [];
+
+        foreach ($requests as $req) {
+            if (!$req->start_time) {
+                continue;
+            }
+
+            $statusStr = $req->status instanceof \BackedEnum ? $req->status->value : (string) $req->status;
+            $statusLabel = match ($statusStr) {
+                RequestStatus::DRIVER_ASSIGNED->value     => 'Terjadwal',
+                RequestStatus::ON_GOING->value            => 'Sedang Jalan',
+                RequestStatus::ASSIGNED_BY_GA->value      => 'Menunggu ACC GA',
+                RequestStatus::APPROVED_DEPARTMENT->value,
+                RequestStatus::APPROVED_HRD->value,
+                RequestStatus::APPROVED_HRD_GA->value,
+                RequestStatus::WAITING_DRIVER->value      => 'Menunggu Alokasi',
+                RequestStatus::SUBMITTED->value           => 'Menunggu ACC Kadep',
+                default                                   => ucfirst(str_replace('_', ' ', $statusStr)),
+            };
+            $isScheduled = in_array($statusStr, [
+                RequestStatus::DRIVER_ASSIGNED->value,
+                RequestStatus::ON_GOING->value,
+                RequestStatus::ASSIGNED_BY_GA->value,
+            ], true);
+
+            // Multi-day itineraries intersecting targetDates
+            if ($req->itineraries && $req->itineraries->isNotEmpty()) {
+                foreach ($req->itineraries as $it) {
+                    if (!$it->date || $it->status === 'completed') {
+                        continue;
+                    }
+                    $itDate = \Carbon\Carbon::parse($it->date)->toDateString();
+                    if (!in_array($itDate, $targetDates, true)) {
+                        continue;
+                    }
+
+                    $mTime = !empty($it->morning_time) ? substr((string) $it->morning_time, 0, 5) : '08:00';
+                    $aTime = !empty($it->afternoon_time) ? substr((string) $it->afternoon_time, 0, 5) : null;
+                    $timeRange = $aTime
+                        ? "Sesi 1: {$mTime} | Sesi 2: {$aTime} WIB"
+                        : "Sesi 1: {$mTime} WIB";
+
+                    $vehicleStr = $it->is_external
+                        ? ($it->external_license_plate ? "Sewa ({$it->external_license_plate})" : 'Sewa Eksternal')
+                        : ($it->vehicle ? "{$it->vehicle->name} ({$it->vehicle->plate_number})" : ($req->vehicle ? "{$req->vehicle->name} ({$req->vehicle->plate_number})" : 'Belum Dialokasikan'));
+                    $driverStr = $it->is_external
+                        ? ($it->external_driver_name ?: 'Sewa Eksternal')
+                        : ($it->driver?->name ?: ($req->driver?->name ?: 'Belum Dialokasikan'));
+
+                    $items[] = [
+                        'id'                    => (int) $req->id,
+                        'date'                  => $itDate,
+                        'date_label'            => \Carbon\Carbon::parse($itDate)->format('d-m-Y'),
+                        'start_time'            => $mTime,
+                        'end_time'              => $aTime ?: $mTime,
+                        'time_range'            => $timeRange,
+                        'trip_mode'             => 'multi_day',
+                        'return_departure_time' => null,
+                        'destination_city'      => $req->destination_city,
+                        'department_name'       => $req->department?->name,
+                        'vehicle_name'          => $vehicleStr,
+                        'driver_name'           => $driverStr,
+                        'is_external'           => (bool) ($it->is_external || $req->is_external),
+                        'status'                => $statusStr,
+                        'status_label'          => $statusLabel,
+                        'is_scheduled'          => $isScheduled,
+                        '_sort'                 => "{$itDate} {$mTime}",
+                    ];
+                }
+                continue;
+            }
+
+            $reqStart = \Carbon\Carbon::parse($req->start_time);
+            $reqEnd = $req->end_time
+                ? \Carbon\Carbon::parse($req->end_time)
+                : $reqStart->copy()->addHours(max(1, (int) ($req->estimated_duration ?: 3)));
+            if ($reqEnd->lte($reqStart)) {
+                $reqEnd = $reqStart->copy()->addHours(3);
+            }
+
+            $startDateStr = $reqStart->toDateString();
+            $endDateStr = $reqEnd->toDateString();
+            $touchesTarget = false;
+            foreach ($targetDates as $td) {
+                if ($td >= $startDateStr && $td <= $endDateStr) {
+                    $touchesTarget = true;
+                    break;
+                }
+            }
+            if (!$touchesTarget) {
+                continue;
+            }
+
+            $startHm = $reqStart->format('H:i');
+            $endHm = $reqEnd->format('H:i');
+            $timeRange = $startDateStr === $endDateStr
+                ? "{$startHm} - {$endHm} WIB"
+                : $reqStart->format('d/m H:i') . ' - ' . $reqEnd->format('d/m H:i') . ' WIB';
+
+            $vehicleStr = $req->is_external
+                ? ($req->external_license_plate ? "Sewa ({$req->external_license_plate})" : 'Sewa Eksternal')
+                : ($req->vehicle ? "{$req->vehicle->name} ({$req->vehicle->plate_number})" : 'Belum Dialokasikan');
+            $driverStr = $req->is_external
+                ? ($req->external_driver_name ?: 'Sewa Eksternal')
+                : ($req->driver?->name ?: 'Belum Dialokasikan');
+
+            $items[] = [
+                'id'                    => (int) $req->id,
+                'date'                  => $startDateStr,
+                'date_label'            => $reqStart->format('d-m-Y'),
+                'start_time'            => $startHm,
+                'end_time'              => $endHm,
+                'time_range'            => $timeRange,
+                'trip_mode'             => $req->trip_mode ?: 'standby',
+                'return_departure_time' => $req->return_departure_time ? \Carbon\Carbon::parse($req->return_departure_time)->format('H:i') : null,
+                'destination_city'      => $req->destination_city,
+                'department_name'       => $req->department?->name,
+                'vehicle_name'          => $vehicleStr,
+                'driver_name'           => $driverStr,
+                'is_external'           => (bool) $req->is_external,
+                'status'                => $statusStr,
+                'status_label'          => $statusLabel,
+                'is_scheduled'          => $isScheduled,
+                '_sort'                 => $reqStart->format('Y-m-d H:i'),
+            ];
+        }
+
+        usort($items, fn ($a, $b) => strcmp($a['_sort'], $b['_sort']));
+
+        return array_map(function ($item) {
+            unset($item['_sort']);
+            return $item;
+        }, $items);
     }
 
     private static function evaluateWindowAvailability(
