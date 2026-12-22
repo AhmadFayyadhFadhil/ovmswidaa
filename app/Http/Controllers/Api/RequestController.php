@@ -302,41 +302,31 @@ class RequestController extends Controller
         $passengers = $validated['passengers'] ?? null;
         unset($validated['passengers']);
 
+        // Validate passenger conflicts before saving changes
+        if ($passengers !== null) {
+            try {
+                CreateRequestAction::validatePassengerConflicts(
+                    $passengers,
+                    (string) ($validated['start_time'] ?? $vehicleRequest->start_time),
+                    $validated['end_time'] ?? ($vehicleRequest->end_time ? (string) $vehicleRequest->end_time : null),
+                    (int) $vehicleRequest->id,
+                    isset($validated['estimated_duration'])
+                        ? (int) $validated['estimated_duration']
+                        : ($vehicleRequest->estimated_duration ? (int) $vehicleRequest->estimated_duration : null)
+                );
+            } catch (\Throwable $e) {
+                return response()->json([
+                    'status'  => 'error',
+                    'message' => $e->getMessage(),
+                ], 422);
+            }
+        }
+
         // Update request
         $vehicleRequest->update($validated);
 
         // Update passengers if provided
         if ($passengers !== null) {
-             $date = date('Y-m-d', strtotime($vehicleRequest->start_time));
-             foreach ($passengers as $passengerData) {
-                 if (empty($passengerData['name'])) continue;
-                 $name = trim($passengerData['name']);
-                 
-                 $hasConflict = \App\Models\Passenger::where('name', $name)
-                     ->whereHas('request', function ($q) use ($date, $vehicleRequest) {
-                         $q->whereDate('start_time', $date)
-                           ->where('id', '!=', $vehicleRequest->id)
-                           ->whereIn('status', [
-                               RequestStatus::SUBMITTED->value,
-                               RequestStatus::APPROVED_DEPARTMENT->value,
-                               RequestStatus::ASSIGNED_BY_GA->value,
-                               RequestStatus::APPROVED_HRD->value,
-                               RequestStatus::APPROVED_HRD_GA->value,
-                               RequestStatus::WAITING_DRIVER->value,
-                               RequestStatus::DRIVER_ASSIGNED->value,
-                               RequestStatus::ON_GOING->value,
-                           ]);
-                     })
-                     ->exists();
-                 
-                 if ($hasConflict) {
-                     return response()->json([
-                         'status' => 'error',
-                         'message' => "Penumpang '{$name}' sudah terdaftar pada perjalanan lain pada tanggal tersebut. Silakan pilih penumpang lain yang tidak memiliki jadwal perjalanan."
-                     ], 422);
-                 }
-             }
-
              // Delete old passengers and create new ones
              $vehicleRequest->passengers()->delete();
              $picIdx = -1;
