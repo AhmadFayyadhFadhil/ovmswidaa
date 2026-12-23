@@ -297,32 +297,33 @@ class RolePermissionController extends Controller
             return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
         }
 
-        // Count users per role across model_has_roles (deduplicated by model_id)
-        $userCounts = DB::table('model_has_roles')
+        // Count users per role across model_has_roles (deduplicated by model_id, case-insensitive)
+        $userCountsRaw = DB::table('model_has_roles')
             ->join('roles', 'roles.id', '=', 'model_has_roles.role_id')
             ->where('model_has_roles.model_type', \App\Models\User::class)
-            ->select('roles.name', DB::raw('COUNT(DISTINCT model_has_roles.model_id) as total'))
-            ->groupBy('roles.name')
-            ->pluck('total', 'roles.name')
+            ->select(DB::raw('LOWER(roles.name) as role_key'), DB::raw('COUNT(DISTINCT model_has_roles.model_id) as total'))
+            ->groupBy(DB::raw('LOWER(roles.name)'))
+            ->pluck('total', 'role_key')
             ->all();
 
         $orderedNames = RolePermissionSeeder::ROLE_NAMES;
         $rolesFromDb = Role::where('guard_name', 'sanctum')
             ->with('permissions:id,name')
             ->get()
-            ->keyBy('name');
+            ->keyBy(fn ($r) => strtolower($r->name));
 
         // Fallback to web guard if sanctum roles are absent in a fresh environment
         if ($rolesFromDb->isEmpty()) {
             $rolesFromDb = Role::where('guard_name', 'web')
                 ->with('permissions:id,name')
                 ->get()
-                ->keyBy('name');
+                ->keyBy(fn ($r) => strtolower($r->name));
         }
 
         $roles = [];
         foreach ($orderedNames as $name) {
-            $role = $rolesFromDb->get($name);
+            $roleKey = strtolower($name);
+            $role = $rolesFromDb->get($roleKey);
             if (!$role) {
                 continue;
             }
@@ -334,12 +335,12 @@ class RolePermissionController extends Controller
 
             $roles[] = [
                 'id' => $role->id,
-                'name' => $role->name,
+                'name' => $name,
                 'label' => $meta['label'],
                 'description' => $meta['description'],
                 'icon' => $meta['icon'],
-                'users_count' => (int) ($userCounts[$role->name] ?? 0),
-                'is_locked' => strtolower($role->name) === 'admin',
+                'users_count' => (int) ($userCountsRaw[$roleKey] ?? 0),
+                'is_locked' => $roleKey === 'admin',
                 'permissions' => $role->permissions->pluck('name')->values()->all(),
             ];
         }
@@ -387,7 +388,7 @@ class RolePermissionController extends Controller
             app()[PermissionRegistrar::class]->forgetCachedPermissions();
 
             foreach (['web', 'sanctum'] as $guard) {
-                $guardRole = Role::where('name', $role->name)
+                $guardRole = Role::whereRaw('LOWER(name) = ?', [strtolower($role->name)])
                     ->where('guard_name', $guard)
                     ->first();
 
