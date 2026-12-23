@@ -119,13 +119,7 @@ class VehicleController extends Controller
     public function store(StoreVehicleRequest $request): JsonResponse
     {
         $user = Auth::user();
-        $isAuthorized = $user && (
-            $user->hasRoleDirect(['Admin', 'admin', 'GA', 'ga']) ||
-            $user->isHrGaHead() ||
-            ($user->isHrGaDepartment() && $user->hasRoleDirect(['Approver', 'approver']))
-        );
-
-        if (!$isAuthorized) {
+        if (!$user || !$user->canManageVehicles()) {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
         }
 
@@ -160,7 +154,7 @@ class VehicleController extends Controller
     public function show(Vehicle $vehicle): JsonResponse
     {
         $authUser = Auth::user();
-        if (!$authUser || !$authUser->hasRoleDirect(['Admin', 'admin', 'GA', 'ga', 'HRHead', 'Approver', 'approver', 'Driver', 'driver', 'Security', 'security'])) {
+        if (!$authUser || !$authUser->hasRoleDirect(['Admin', 'GA', 'HRHead', 'Approver', 'Driver', 'Driver Coordinator', 'driver_coordinator', 'coordinator', 'Security'])) {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
         }
 
@@ -173,13 +167,7 @@ class VehicleController extends Controller
     public function update(UpdateVehicleRequest $request, Vehicle $vehicle): JsonResponse
     {
         $user = Auth::user();
-        $isAuthorized = $user && (
-            $user->hasRoleDirect(['Admin', 'admin', 'GA', 'ga']) ||
-            $user->isHrGaHead() ||
-            ($user->isHrGaDepartment() && $user->hasRoleDirect(['Approver', 'approver']))
-        );
-
-        if (!$isAuthorized) {
+        if (!$user || !$user->canManageVehicles()) {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
         }
 
@@ -214,13 +202,7 @@ class VehicleController extends Controller
     public function destroy(Vehicle $vehicle): JsonResponse
     {
         $user = Auth::user();
-        $isAuthorized = $user && (
-            $user->hasRoleDirect(['Admin', 'admin', 'GA', 'ga']) ||
-            $user->isHrGaHead() ||
-            ($user->isHrGaDepartment() && $user->hasRoleDirect(['Approver', 'approver']))
-        );
-
-        if (!$isAuthorized) {
+        if (!$user || !$user->canManageVehicles()) {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
         }
 

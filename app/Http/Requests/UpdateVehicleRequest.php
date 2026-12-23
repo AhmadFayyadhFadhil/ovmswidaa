@@ -12,12 +12,7 @@ class UpdateVehicleRequest extends FormRequest
      */
     public function authorize(): bool
     {
-        $user = $this->user();
-        return $user && (
-            $user->hasRoleDirect(['Admin', 'admin', 'GA', 'ga']) ||
-            $user->isHrGaHead() ||
-            ($user->isHrGaDepartment() && $user->hasRoleDirect(['Approver', 'approver']))
-        );
+        return (bool) $this->user()?->canManageVehicles();
     }
 
     /**

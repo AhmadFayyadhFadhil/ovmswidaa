@@ -262,6 +262,19 @@ class User extends Authenticatable
     }
 
     /**
+     * Determine whether this user can create, update, or delete fleet vehicles.
+     */
+    public function canManageVehicles(): bool
+    {
+        return $this->hasRoleDirect([
+            'Admin', 'GA',
+            'Driver Coordinator', 'driver_coordinator', 'coordinator',
+        ]) ||
+            $this->isHrGaHead() ||
+            ($this->isHrGaDepartment() && $this->hasRoleDirect(['Approver']));
+    }
+
+    /**
      * Determine whether this user can bypass the 24-hour (H-1) lead-time and daily request quota.
      */
     public function canBypassRequestLimits(): bool
