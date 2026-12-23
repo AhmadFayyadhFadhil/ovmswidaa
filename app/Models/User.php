@@ -262,10 +262,45 @@ class User extends Authenticatable
     }
 
     /**
+     * Get merged permission names from user's roles and direct assignments.
+     */
+    public function getAllPermissionNames(): array
+    {
+        $direct = $this->permissions()->pluck('name')->all();
+        $viaRoles = \Spatie\Permission\Models\Permission::query()
+            ->whereHas('roles', function ($q) {
+                $q->whereIn('roles.id', $this->roles()->pluck('roles.id'));
+            })
+            ->pluck('name')
+            ->all();
+
+        return array_values(array_unique(array_merge($direct, $viaRoles)));
+    }
+
+    /**
      * Determine whether this user can create, update, or delete fleet vehicles.
+     * Uses dynamic Spatie permissions with safe fallback to legacy role checks.
      */
     public function canManageVehicles(): bool
     {
+        if (
+            $this->hasPermissionDirect('create-vehicle') ||
+            $this->hasPermissionDirect('update-vehicle') ||
+            $this->hasPermissionDirect('delete-vehicle')
+        ) {
+            return true;
+        }
+
+        $hasSeededPerms = \Spatie\Permission\Models\Permission::query()
+            ->whereIn('name', ['create-vehicle', 'update-vehicle', 'delete-vehicle'])
+            ->exists();
+
+        if ($hasSeededPerms && $this->roles()->whereHas('permissions')->exists()) {
+            return $this->hasRoleDirect(['Admin']) ||
+                $this->isHrGaHead() ||
+                ($this->isHrGaDepartment() && $this->hasRoleDirect(['Approver']));
+        }
+
         return $this->hasRoleDirect([
             'Admin', 'GA',
             'Driver Coordinator', 'driver_coordinator', 'coordinator',
@@ -276,6 +311,7 @@ class User extends Authenticatable
 
     /**
      * Determine whether this user can bypass the 24-hour (H-1) lead-time and daily request quota.
+     * Preserves individual exemptions (e.g. Pak Denny Herlambang 0879) until Phase 2 per-user overrides.
      */
     public function canBypassRequestLimits(): bool
     {
@@ -283,15 +319,9 @@ class User extends Authenticatable
         $name = strtolower(trim($this->name ?? ''));
         $nik = strtolower(trim((string) ($this->nik ?? '')));
 
-        return $this->is_department_head
-            || $this->hasRoleDirect([
-                'GA', 'ga',
-                'Admin', 'admin',
-                'Driver Coordinator', 'driver coordinator', 'coordinator',
-                'Driver', 'driver',
-                'Approver', 'approver',
-                'Security', 'security',
-            ])
+        if (
+            $this->hasPermissionDirect('bypass-request-limit')
+            || $this->is_department_head
             || $this->isHrGaHead()
             || str_contains($email, 'gateam')
             || str_contains($email, 'melodi')
@@ -300,7 +330,27 @@ class User extends Authenticatable
             || str_contains($email, 'herlambang')
             || $nik === '0879'
             || str_contains($name, 'denny herlambang')
-            || str_contains($name, 'deny herlambang');
+            || str_contains($name, 'deny herlambang')
+        ) {
+            return true;
+        }
+
+        $hasSeededPerm = \Spatie\Permission\Models\Permission::query()
+            ->where('name', 'bypass-request-limit')
+            ->exists();
+
+        if ($hasSeededPerm && $this->roles()->whereHas('permissions')->exists()) {
+            return false;
+        }
+
+        return $this->hasRoleDirect([
+            'GA', 'ga',
+            'Admin', 'admin',
+            'Driver Coordinator', 'driver coordinator', 'coordinator',
+            'Driver', 'driver',
+            'Approver', 'approver',
+            'Security', 'security',
+        ]);
     }
 
     /**
