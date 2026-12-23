@@ -307,25 +307,70 @@ class AuthController extends Controller
             'email.exists'   => 'Email tidak terdaftar',
         ]);
 
-        // Generate a 6-digit numeric OTP token
-        $token = str_pad(random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
+        $user = User::where('email', $validated['email'])->firstOrFail();
 
-        // Store in password_reset_tokens
+        // Generate a 6-digit numeric OTP token
+        $token = str_pad((string) random_int(100000, 999999), 6, '0', STR_PAD_LEFT);
+        $expiresMinutes = 15;
+
+        // Store hashed OTP in password_reset_tokens
         DB::table('password_reset_tokens')->updateOrInsert(
             ['email' => $validated['email']],
             [
-                'token' => Hash::make($token),
+                'token'      => Hash::make($token),
                 'created_at' => now(),
             ]
         );
 
+        try {
+            $recipientName = e($user->name ?: 'Pengguna OVMS');
+            $safeOtp = e($token);
+            $html = "
+                <div style=\"font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden;\">
+                    <div style=\"background: #1e3a8a; color: #ffffff; padding: 20px 24px;\">
+                        <h2 style=\"margin: 0; font-size: 18px;\">OVMS — PT Widatra Bhakti</h2>
+                        <p style=\"margin: 4px 0 0; font-size: 12px; opacity: 0.9;\">Kode Verifikasi Reset Kata Sandi</p>
+                    </div>
+                    <div style=\"padding: 24px; color: #0f172a;\">
+                        <p style=\"margin: 0 0 12px; font-size: 14px;\">Halo <strong>{$recipientName}</strong>,</p>
+                        <p style=\"margin: 0 0 16px; font-size: 13px; color: #475569; line-height: 1.5;\">
+                            Kami menerima permintaan untuk mereset kata sandi akun OVMS Anda. Gunakan kode OTP 6 digit di bawah ini untuk melanjutkan:
+                        </p>
+                        <div style=\"background: #f1f5f9; border: 1px dashed #94a3b8; border-radius: 10px; padding: 16px; text-align: center; margin: 18px 0;\">
+                            <span style=\"font-size: 28px; font-weight: bold; letter-spacing: 8px; color: #1e3a8a;\">{$safeOtp}</span>
+                        </div>
+                        <p style=\"margin: 0 0 8px; font-size: 12px; color: #dc2626; font-weight: bold;\">
+                            Kode ini hanya berlaku selama {$expiresMinutes} menit dan bersifat rahasia.
+                        </p>
+                        <p style=\"margin: 12px 0 0; font-size: 12px; color: #64748b;\">
+                            Jika Anda tidak merasa meminta reset kata sandi, abaikan email ini.
+                        </p>
+                    </div>
+                </div>
+            ";
+
+            \Illuminate\Support\Facades\Mail::html($html, function ($message) use ($user) {
+                $message->to($user->email, $user->name ?: $user->email)
+                    ->subject('Kode OTP Reset Password OVMS PT Widatra Bhakti');
+            });
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::error('Forgot Password Mail Error: ' . $e->getMessage(), [
+                'email' => $validated['email'],
+            ]);
+
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Gagal mengirim email kode OTP. Silakan coba lagi beberapa saat atau hubungi tim IT.',
+            ], 500);
+        }
+
         return response()->json([
             'status'  => 'success',
-            'message' => 'Token reset password telah dikirim (gunakan token berikut untuk mereset).',
+            'message' => "Kode OTP 6 digit telah dikirim ke {$validated['email']}. Silakan cek Inbox atau folder Spam (berlaku {$expiresMinutes} menit).",
             'data'    => [
-                'email' => $validated['email'],
-                'token' => $token, // Returned for ease of local demo/dev flow
-            ]
+                'email'              => $validated['email'],
+                'expires_in_minutes' => $expiresMinutes,
+            ],
         ], 200);
     }
 
@@ -333,13 +378,14 @@ class AuthController extends Controller
     {
         $validated = $request->validate([
             'email'    => 'required|email|exists:users,email',
-            'token'    => 'required|string',
+            'token'    => 'required|string|size:6',
             'password' => 'required|string|min:6|confirmed',
         ], [
             'email.required'     => 'Email harus diisi',
             'email.email'        => 'Format email tidak valid',
             'email.exists'       => 'Email tidak terdaftar',
-            'token.required'     => 'Token reset password harus diisi',
+            'token.required'     => 'Kode OTP reset password harus diisi',
+            'token.size'         => 'Kode OTP harus terdiri dari 6 digit',
             'password.required'  => 'Password baru harus diisi',
             'password.min'       => 'Password baru minimal 6 karakter',
             'password.confirmed' => 'Konfirmasi password tidak cocok',
@@ -349,10 +395,26 @@ class AuthController extends Controller
             ->where('email', $validated['email'])
             ->first();
 
-        if (!$reset || !Hash::check($validated['token'], $reset->token)) {
+        if (!$reset) {
             return response()->json([
                 'status'  => 'error',
-                'message' => 'Token reset password tidak valid atau telah kedaluwarsa.',
+                'message' => 'Kode OTP tidak ditemukan atau sudah digunakan. Silakan minta kode baru.',
+            ], 422);
+        }
+
+        if ($reset->created_at && \Carbon\Carbon::parse($reset->created_at)->addMinutes(15)->isPast()) {
+            DB::table('password_reset_tokens')->where('email', $validated['email'])->delete();
+
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Kode OTP telah kedaluwarsa (melebihi 15 menit). Silakan minta kode baru.',
+            ], 422);
+        }
+
+        if (!Hash::check(trim($validated['token']), $reset->token)) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Kode OTP tidak valid. Periksa kembali kode di email Anda.',
             ], 422);
         }
 
@@ -362,6 +424,9 @@ class AuthController extends Controller
         $user = User::where('email', $validated['email'])->firstOrFail();
         $user->password = $validated['password'];
         $user->save();
+
+        // Invalidate previous API tokens so old sessions must re-login with the new password
+        $user->tokens()->delete();
 
         return response()->json([
             'status'  => 'success',
