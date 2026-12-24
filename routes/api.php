@@ -140,6 +140,10 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/assignments/{assignment}', [AssignmentController::class, 'destroy']);
     Route::post('/assignments/{assignment}/cancel', [AssignmentController::class, 'cancel']);
 
+    // ===== ROLE & PERMISSION MATRIX ENDPOINTS (Admin only) =====
+    Route::get('/roles/matrix', [\App\Http\Controllers\Api\RolePermissionController::class, 'matrix']);
+    Route::put('/roles/{role}/permissions', [\App\Http\Controllers\Api\RolePermissionController::class, 'updatePermissions']);
+
     // ===== AUDIT LOG ENDPOINTS =====
     Route::get('/audit-logs', [AuditLogController::class, 'index']);
     Route::get('/audit-logs/{type}/{id}', [AuditLogController::class, 'show']);

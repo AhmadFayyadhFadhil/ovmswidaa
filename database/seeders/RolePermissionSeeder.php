@@ -5,37 +5,117 @@ namespace Database\Seeders;
 use Illuminate\Database\Seeder;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\Models\Permission;
+use Spatie\Permission\PermissionRegistrar;
 
 class RolePermissionSeeder extends Seeder
 {
+    public const PERMISSIONS = [
+        // Dashboard
+        'view-dashboard',
+
+        // Permohonan
+        'create-request', 'view-own-request', 'view-all-requests',
+        'update-request', 'delete-request',
+        'create-urgent-request', 'bypass-request-limit',
+
+        // Persetujuan
+        'approve-request', 'reject-request', 'approve-ga-final',
+
+        // Operasional & Alokasi
+        'create-assignment', 'update-assignment', 'delete-assignment', 'pool-trip',
+
+        // Manajemen Kendaraan
+        'view-vehicle', 'create-vehicle', 'update-vehicle', 'delete-vehicle',
+
+        // Driver & Tugas
+        'view-driver', 'manage-driver', 'execute-driver-trip',
+
+        // Pemeriksaan Gerbang (Security)
+        'scan-request', 'view-scan-history',
+
+        // Riwayat & Laporan KM
+        'view-operational-history', 'export-report',
+
+        // Administrasi & Sistem
+        'view-user', 'create-user', 'update-user', 'delete-user',
+        'manage-roles', 'manage-settings', 'view-audit-log',
+    ];
+
+    public const ROLE_NAMES = [
+        'Admin',
+        'GA',
+        'Approver',
+        'Driver Coordinator',
+        'Driver',
+        'Security',
+        'Employee',
+    ];
+
+    public static function defaultMatrix(): array
+    {
+        return [
+            'Admin' => self::PERMISSIONS,
+            'GA' => [
+                'view-dashboard',
+                'view-own-request', 'create-request', 'update-request',
+                'view-all-requests', 'create-urgent-request', 'bypass-request-limit',
+                'approve-request', 'reject-request', 'approve-ga-final',
+                'create-assignment', 'update-assignment', 'delete-assignment', 'pool-trip',
+                'view-vehicle', 'create-vehicle', 'update-vehicle', 'delete-vehicle',
+                'view-driver', 'manage-driver',
+                'scan-request', 'view-scan-history',
+                'view-operational-history', 'export-report',
+                'view-user', 'create-user', 'update-user',
+                'manage-settings', 'view-audit-log',
+            ],
+            'Driver Coordinator' => [
+                'view-dashboard',
+                'view-own-request', 'create-request',
+                'view-all-requests', 'bypass-request-limit',
+                'create-assignment', 'update-assignment', 'pool-trip',
+                'view-vehicle', 'create-vehicle', 'update-vehicle', 'delete-vehicle',
+                'view-driver', 'manage-driver', 'execute-driver-trip',
+                'view-operational-history', 'export-report',
+            ],
+            'Approver' => [
+                'view-dashboard',
+                'view-own-request', 'create-request',
+                'view-all-requests', 'bypass-request-limit',
+                'approve-request', 'reject-request',
+                'view-vehicle', 'view-audit-log',
+            ],
+            'Driver' => [
+                'view-dashboard',
+                'view-own-request', 'create-request', 'bypass-request-limit',
+                'view-vehicle', 'execute-driver-trip',
+            ],
+            'Security' => [
+                'view-dashboard',
+                'view-own-request', 'create-request', 'bypass-request-limit',
+                'view-all-requests',
+                'scan-request', 'view-scan-history',
+            ],
+            'Employee' => [
+                'view-dashboard',
+                'view-own-request', 'create-request',
+                'view-vehicle',
+            ],
+        ];
+    }
+
     public function run(): void
     {
-        app()[\Spatie\Permission\PermissionRegistrar::class]->forgetCachedPermissions();
+        app()[PermissionRegistrar::class]->forgetCachedPermissions();
 
-        $permissions = [
-            'create-request', 'view-own-request', 'view-all-requests',
-            'update-request', 'delete-request', 'approve-request', 'reject-request',
-            'view-vehicle', 'create-vehicle', 'update-vehicle', 'delete-vehicle',
-            'view-user', 'create-user', 'update-user', 'delete-user',
-            'view-audit-log', 'create-assignment', 'update-assignment', 'delete-assignment',
-            'scan-request',
-        ];
-
-        // Buat permission untuk guard web DAN sanctum
         foreach (['web', 'sanctum'] as $guard) {
-            foreach ($permissions as $permission) {
+            foreach (self::PERMISSIONS as $permission) {
                 Permission::firstOrCreate([
                     'name'       => $permission,
                     'guard_name' => $guard,
                 ]);
             }
-        }
 
-        app()[\Spatie\Permission\PermissionRegistrar::class]->forgetCachedPermissions();
-
-        // Buat role untuk guard web DAN sanctum
-        foreach (['web', 'sanctum'] as $guard) {
-            foreach (['Admin', 'GA', 'Approver', 'Employee', 'Driver', 'Driver Coordinator', 'Security'] as $roleName) {
+            foreach (self::ROLE_NAMES as $roleName) {
                 Role::firstOrCreate([
                     'name'       => $roleName,
                     'guard_name' => $guard,
@@ -43,54 +123,21 @@ class RolePermissionSeeder extends Seeder
             }
         }
 
-        app()[\Spatie\Permission\PermissionRegistrar::class]->forgetCachedPermissions();
+        app()[PermissionRegistrar::class]->forgetCachedPermissions();
+
+        $matrix = self::defaultMatrix();
 
         foreach (['web', 'sanctum'] as $guard) {
             $allPerms = Permission::where('guard_name', $guard)->get();
 
-            $admin       = Role::where('name', 'Admin')->where('guard_name', $guard)->first();
-            $ga          = Role::where('name', 'GA')->where('guard_name', $guard)->first();
-            $approver    = Role::where('name', 'Approver')->where('guard_name', $guard)->first();
-            $employee    = Role::where('name', 'Employee')->where('guard_name', $guard)->first();
-            $driver      = Role::where('name', 'Driver')->where('guard_name', $guard)->first();
-            $coordinator = Role::where('name', 'Driver Coordinator')->where('guard_name', $guard)->first();
-            $security    = Role::where('name', 'Security')->where('guard_name', $guard)->first();
-
-            $admin->syncPermissions($allPerms);
-
-            $ga->syncPermissions($allPerms->whereIn('name', [
-                'create-request',
-                'view-vehicle', 'create-vehicle', 'update-vehicle', 'delete-vehicle',
-                'view-all-requests', 'view-audit-log',
-                'create-assignment', 'update-assignment', 'delete-assignment',
-                'scan-request',
-            ]));
-
-            $approver->syncPermissions($allPerms->whereIn('name', [
-                'create-request', 'view-own-request',
-                'view-all-requests', 'approve-request', 'reject-request',
-                'view-vehicle', 'view-audit-log', 'create-assignment', 'update-assignment',
-            ]));
-
-            $employee->syncPermissions($allPerms->whereIn('name', [
-                'create-request', 'view-own-request', 'view-vehicle',
-            ]));
-
-            $driver->syncPermissions($allPerms->whereIn('name', [
-                'view-vehicle', 'view-own-request',
-            ]));
-
-            $coordinator->syncPermissions($allPerms->whereIn('name', [
-                'create-request',
-                'view-vehicle', 'view-own-request', 'view-all-requests',
-                'create-assignment', 'update-assignment',
-            ]));
-
-            $security->syncPermissions($allPerms->whereIn('name', [
-                'view-all-requests', 'scan-request'
-            ]));
+            foreach ($matrix as $roleName => $permNames) {
+                $role = Role::where('name', $roleName)->where('guard_name', $guard)->first();
+                if ($role) {
+                    $role->syncPermissions($allPerms->whereIn('name', $permNames));
+                }
+            }
         }
 
-        app()[\Spatie\Permission\PermissionRegistrar::class]->forgetCachedPermissions();
+        app()[PermissionRegistrar::class]->forgetCachedPermissions();
     }
 }
