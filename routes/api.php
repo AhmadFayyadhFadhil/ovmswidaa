@@ -143,6 +143,8 @@ Route::middleware('auth:sanctum')->group(function () {
     // ===== ROLE & PERMISSION MATRIX ENDPOINTS (Admin only) =====
     Route::get('/roles/matrix', [\App\Http\Controllers\Api\RolePermissionController::class, 'matrix']);
     Route::put('/roles/{role}/permissions', [\App\Http\Controllers\Api\RolePermissionController::class, 'updatePermissions']);
+    Route::get('/users/{user}/permissions', [\App\Http\Controllers\Api\RolePermissionController::class, 'userPermissions']);
+    Route::put('/users/{user}/permissions', [\App\Http\Controllers\Api\RolePermissionController::class, 'updateUserPermissions']);
 
     // ===== AUDIT LOG ENDPOINTS =====
     Route::get('/audit-logs', [AuditLogController::class, 'index']);

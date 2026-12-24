@@ -432,4 +432,173 @@ class RolePermissionController extends Controller
             ],
         ], 200);
     }
+
+    /**
+     * Get per-user permission breakdown (from role vs direct override) ala CMMS.
+     */
+    public function userPermissions(\App\Models\User $user): JsonResponse
+    {
+        if (!$this->canManageRoles()) {
+            return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
+        }
+
+        $user->loadMissing('department:id,name');
+        $roleIds = $user->roles()->pluck('roles.id');
+        $roleNames = $user->getRoleNames()->values()->all();
+        $isAdmin = $user->hasRoleDirect(['Admin']);
+
+        $rolePermissions = Permission::query()
+            ->whereHas('roles', function ($q) use ($roleIds) {
+                $q->whereIn('roles.id', $roleIds);
+            })
+            ->pluck('name')
+            ->unique()
+            ->sort()
+            ->values()
+            ->all();
+
+        $directPermissions = $user->permissions()
+            ->pluck('name')
+            ->unique()
+            ->sort()
+            ->values()
+            ->all();
+
+        $effectivePermissions = array_values(array_unique(array_merge($rolePermissions, $directPermissions)));
+        sort($effectivePermissions);
+
+        return response()->json([
+            'status' => 'success',
+            'data' => [
+                'user' => [
+                    'id' => $user->id,
+                    'nik' => $user->nik,
+                    'name' => $user->name,
+                    'email' => $user->email,
+                    'department_name' => $user->department?->name,
+                    'roles' => $roleNames,
+                    'is_admin' => $isAdmin,
+                ],
+                'role_permissions' => $rolePermissions,
+                'direct_permissions' => $directPermissions,
+                'effective_permissions' => $effectivePermissions,
+                'actions' => self::ACTION_COLUMNS,
+                'modules' => self::MODULES,
+            ],
+        ], 200);
+    }
+
+    /**
+     * Update direct per-user permission overrides in model_has_permissions.
+     * Permissions already inherited from the user's role are automatically excluded.
+     */
+    public function updateUserPermissions(Request $request, \App\Models\User $user): JsonResponse
+    {
+        if (!$this->canManageRoles()) {
+            return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
+        }
+
+        if ($user->hasRoleDirect(['Admin'])) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Akun Administrator sudah memiliki akses penuh permanen.',
+            ], 422);
+        }
+
+        $validated = $request->validate([
+            'permissions' => 'present|array',
+            'permissions.*' => 'string',
+        ], [
+            'permissions.present' => 'Daftar izin khusus wajib dikirim.',
+            'permissions.array' => 'Format daftar izin khusus tidak valid.',
+        ]);
+
+        $roleIds = $user->roles()->pluck('roles.id');
+        $rolePermissions = Permission::query()
+            ->whereHas('roles', function ($q) use ($roleIds) {
+                $q->whereIn('roles.id', $roleIds);
+            })
+            ->pluck('name')
+            ->unique()
+            ->all();
+
+        $validRequested = Permission::whereIn('name', $validated['permissions'])
+            ->pluck('name')
+            ->unique()
+            ->all();
+
+        // Keep only true overrides beyond what the user's role already grants
+        $targetDirect = array_values(array_diff($validRequested, $rolePermissions));
+        sort($targetDirect);
+
+        $oldDirect = $user->permissions()
+            ->pluck('name')
+            ->unique()
+            ->sort()
+            ->values()
+            ->all();
+
+        DB::transaction(function () use ($user, $targetDirect) {
+            app()[PermissionRegistrar::class]->forgetCachedPermissions();
+
+            // Prefer sanctum guard permission rows, fall back to web if absent
+            $targetPermIds = Permission::where('guard_name', 'sanctum')
+                ->whereIn('name', $targetDirect)
+                ->pluck('id')
+                ->all();
+
+            if (empty($targetPermIds) && !empty($targetDirect)) {
+                $targetPermIds = Permission::whereIn('name', $targetDirect)
+                    ->get()
+                    ->unique('name')
+                    ->pluck('id')
+                    ->all();
+            }
+
+            DB::table('model_has_permissions')
+                ->where('model_type', \App\Models\User::class)
+                ->where('model_id', $user->id)
+                ->delete();
+
+            if (!empty($targetPermIds)) {
+                $rows = array_map(fn ($pid) => [
+                    'permission_id' => $pid,
+                    'model_type' => \App\Models\User::class,
+                    'model_id' => $user->id,
+                ], $targetPermIds);
+                DB::table('model_has_permissions')->insert($rows);
+            }
+
+            app()[PermissionRegistrar::class]->forgetCachedPermissions();
+        });
+
+        $added = array_values(array_diff($targetDirect, $oldDirect));
+        $removed = array_values(array_diff($oldDirect, $targetDirect));
+
+        AuditLog::create([
+            'user_id' => Auth::id(),
+            'auditable_id' => $user->id,
+            'auditable_type' => \App\Models\User::class,
+            'action' => "updated direct permissions for {$user->name}",
+            'old_values' => ['direct_permissions' => $oldDirect],
+            'new_values' => [
+                'direct_permissions' => $targetDirect,
+                'added' => $added,
+                'removed' => $removed,
+            ],
+        ]);
+
+        return response()->json([
+            'status' => 'success',
+            'message' => "Izin khusus untuk {$user->name} berhasil disimpan.",
+            'data' => [
+                'user_id' => $user->id,
+                'role_permissions' => collect($rolePermissions)->sort()->values()->all(),
+                'direct_permissions' => $targetDirect,
+                'effective_permissions' => $user->fresh()->getAllPermissionNames(),
+                'added' => $added,
+                'removed' => $removed,
+            ],
+        ], 200);
+    }
 }
