@@ -43,7 +43,14 @@ class AssignmentController extends Controller
 
         $query = Assignment::with(['request.user', 'request.passengers.department', 'request.driver', 'request.vehicle', 'request.operationalTrip.vehicle', 'request.operationalTrip.driver', 'request.operationalTrips.driver', 'request.operationalTrips.vehicle', 'request.assignments.driver', 'request.assignments.vehicle', 'request.approvals.approver', 'request.itineraries.driver', 'request.itineraries.vehicle', 'driver', 'vehicle', 'assignedBy']);
 
-        if (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Driver Coordinator', 'driver coordinator', 'coordinator']) && !Auth::user()->isHrGaHead()) {
+        $canViewAllAssignments = $this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Driver Coordinator', 'driver coordinator', 'coordinator'])
+            || Auth::user()->isHrGaHead()
+            || $user->hasPermissionDirect('create-assignment')
+            || $user->hasPermissionDirect('update-assignment')
+            || $user->hasPermissionDirect('delete-assignment')
+            || $user->hasPermissionDirect('pool-trip');
+
+        if (!$canViewAllAssignments) {
             $query->where('driver_id', $user->id);
         }
 
@@ -73,7 +80,7 @@ class AssignmentController extends Controller
     {
         try {
             $user = Auth::user();
-            if (!$user || (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Approver', 'approver', 'HRD', 'hrd', 'head', 'Driver Coordinator', 'driver coordinator', 'coordinator']) && !$user->isHrGaHead())) {
+            if (!$user || (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Approver', 'approver', 'HRD', 'hrd', 'head', 'Driver Coordinator', 'driver coordinator', 'coordinator']) && !$user->isHrGaHead() && !$user->hasPermissionDirect('pool-trip') && !$user->hasPermissionDirect('create-assignment'))) {
                 return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
             }
 
@@ -136,7 +143,7 @@ class AssignmentController extends Controller
             }
 
             $user = Auth::user();
-            if (!$user || (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Approver', 'approver', 'HRD', 'hrd', 'head', 'Driver Coordinator', 'driver coordinator', 'coordinator']) && !$user->isHrGaHead())) {
+            if (!$user || (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Approver', 'approver', 'HRD', 'hrd', 'head', 'Driver Coordinator', 'driver coordinator', 'coordinator']) && !$user->isHrGaHead() && !$user->hasPermissionDirect('create-assignment'))) {
                 return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
             }
 
@@ -451,7 +458,8 @@ class AssignmentController extends Controller
 
     public function destroy(Assignment $assignment): JsonResponse
     {
-        if (!$this->hasRoleDirect(Auth::user(), ['Admin', 'admin'])) {
+        $user = Auth::user();
+        if (!$user || (!$this->hasRoleDirect($user, ['Admin', 'admin']) && !$user->hasPermissionDirect('delete-assignment'))) {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
         }
 
@@ -467,7 +475,7 @@ class AssignmentController extends Controller
     public function cancel(Assignment $assignment): JsonResponse
     {
         $user = Auth::user();
-        if (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Driver Coordinator', 'driver coordinator', 'coordinator']) && !$user->isHrGaHead()) {
+        if (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Driver Coordinator', 'driver coordinator', 'coordinator']) && !$user->isHrGaHead() && !$user->hasPermissionDirect('delete-assignment') && !$user->hasPermissionDirect('update-assignment')) {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
         }
 
@@ -522,7 +530,7 @@ class AssignmentController extends Controller
     public function storeDailyAssignments(Request $request, VehicleRequest $vehicleRequest): JsonResponse
     {
         $user = Auth::user();
-        if (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Driver Coordinator', 'driver coordinator']) && !$user->isHrGaHead()) {
+        if (!$this->hasRoleDirect($user, ['Admin', 'admin', 'GA', 'ga', 'Driver Coordinator', 'driver coordinator']) && !$user->isHrGaHead() && !$user->hasPermissionDirect('create-assignment') && !$user->hasPermissionDirect('update-assignment')) {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
         }
 

@@ -21,8 +21,9 @@ class AuditLogController extends Controller
         $isAdmin = $user->hasRoleDirect('Admin');
         $isGA = $user->hasRoleDirect('GA');
         $isSecurity = $user->hasRoleDirect('Security');
+        $hasAuditPerm = $user->hasPermissionDirect('view-audit-log');
 
-        if (!$isAdmin && !$isGA && !$user->isHrGaHead() && !$isApprover && !$isSecurity) {
+        if (!$isAdmin && !$isGA && !$user->isHrGaHead() && !$isApprover && !$isSecurity && !$hasAuditPerm) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Unauthorized'
@@ -145,7 +146,7 @@ class AuditLogController extends Controller
     public function show(Request $request, string $type, int $id): JsonResponse
     {
         $user = Auth::user();
-        if (!$user->hasRoleDirect(['Admin', 'admin', 'GA', 'ga', 'Approver', 'approver', 'Security', 'security']) && !$user->isHrGaHead()) {
+        if (!$user->hasRoleDirect(['Admin', 'admin', 'GA', 'ga', 'Approver', 'approver', 'Security', 'security']) && !$user->isHrGaHead() && !$user->hasPermissionDirect('view-audit-log')) {
             return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 403);
         }
 
