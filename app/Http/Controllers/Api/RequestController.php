@@ -105,7 +105,7 @@ class RequestController extends Controller
         } elseif ($isCoordinator && !$isAdmin && !$isGA) {
             // Coordinator can view all requests or all fleet requests to allocate drivers
             // (e.g. from Alokasi Armada /gahrd/requests and Kalender /gahrd/calendar)
-        } elseif (!$isAdmin && !$isApprover && !$isGA && !$isSecurity && !$isHrGaHead) {
+        } elseif (!$isAdmin && !$isApprover && !$isGA && !$isSecurity && !$isHrGaHead && !$user->hasPermissionDirect('view-all-requests') && !$user->hasPermissionDirect('view-operational-history')) {
             if ($isDriver) {
                 $query->where(function ($q) use ($user) {
                     $q->where('user_id', $user->id)
@@ -256,6 +256,8 @@ class RequestController extends Controller
             !$user->hasRoleDirect('GA') && 
             !$user->hasRoleDirect(['Driver Coordinator', 'driver coordinator']) &&
             !$user->hasRoleDirect('Security') && 
+            !$user->hasPermissionDirect('view-all-requests') &&
+            !$user->hasPermissionDirect('view-operational-history') &&
             $vehicleRequest->driver_id !== $user->id && 
             $vehicleRequest->return_driver_id !== $user->id && 
             $vehicleRequest->operationalTrip?->driver_id !== $user->id &&

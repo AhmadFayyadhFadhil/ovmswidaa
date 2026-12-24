@@ -199,7 +199,7 @@ class User extends Authenticatable
             return null;
         }
 
-        // Priority: (not requester) > is_department_head > approver/manager role
+        // Priority: (not requester) > is_department_head > pure dept head (non-GA) > has phone
         return $deptMatches
             ->sortByDesc(function ($u) use ($excludeUserId) {
                 $score = 0;
@@ -208,6 +208,10 @@ class User extends Authenticatable
                 }
                 if ($u->is_department_head) {
                     $score += 50;
+                }
+                $roleNames = $u->roles->pluck('name')->map(fn ($n) => strtolower($n))->all();
+                if (!in_array('ga', $roleNames, true)) {
+                    $score += 25;
                 }
                 if (!empty($u->phone)) {
                     $score += 10;
@@ -326,11 +330,6 @@ class User extends Authenticatable
             || str_contains($email, 'gateam')
             || str_contains($email, 'melodi')
             || str_contains($email, 'winaryo')
-            || $email === 'denny@widatra.com'
-            || str_contains($email, 'herlambang')
-            || $nik === '0879'
-            || str_contains($name, 'denny herlambang')
-            || str_contains($name, 'deny herlambang')
         ) {
             return true;
         }
