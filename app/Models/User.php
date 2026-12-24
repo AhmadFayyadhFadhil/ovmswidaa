@@ -326,11 +326,6 @@ class User extends Authenticatable
             || str_contains($email, 'gateam')
             || str_contains($email, 'melodi')
             || str_contains($email, 'winaryo')
-            || $email === 'denny@widatra.com'
-            || str_contains($email, 'herlambang')
-            || $nik === '0879'
-            || str_contains($name, 'denny herlambang')
-            || str_contains($name, 'deny herlambang')
         ) {
             return true;
         }
