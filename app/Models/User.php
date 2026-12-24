@@ -199,7 +199,7 @@ class User extends Authenticatable
             return null;
         }
 
-        // Priority: (not requester) > is_department_head > approver/manager role
+        // Priority: (not requester) > is_department_head > pure dept head (non-GA) > has phone
         return $deptMatches
             ->sortByDesc(function ($u) use ($excludeUserId) {
                 $score = 0;
@@ -208,6 +208,10 @@ class User extends Authenticatable
                 }
                 if ($u->is_department_head) {
                     $score += 50;
+                }
+                $roleNames = $u->roles->pluck('name')->map(fn ($n) => strtolower($n))->all();
+                if (!in_array('ga', $roleNames, true)) {
+                    $score += 25;
                 }
                 if (!empty($u->phone)) {
                     $score += 10;
