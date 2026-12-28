@@ -100,6 +100,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/requests/{vehicleRequest}/approve', [RequestController::class, 'approve']);
     Route::post('/requests/{vehicleRequest}/reject', [RequestController::class, 'reject']);
     Route::post('/requests/{vehicleRequest}/start', [RequestController::class, 'start']);
+    Route::post('/requests/{vehicleRequest}/reset-start', [RequestController::class, 'resetStart']);
     Route::post('/requests/{vehicleRequest}/complete', [RequestController::class, 'complete']);
     Route::post('/requests/{vehicleRequest}/record-start-km', [RequestController::class, 'recordStartKm']);
     Route::post('/requests/{vehicleRequest}/record-end-km', [RequestController::class, 'recordEndKm']);

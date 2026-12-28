@@ -1710,4 +1710,123 @@ class RequestController extends Controller
             ], 422);
         }
     }
+
+    /**
+     * Emergency rollback for Admin/GA when a driver accidentally starts the wrong trip
+     * or records start_km on the wrong request (resets back to driver_assigned).
+     */
+    public function resetStart(Request $httpRequest, VehicleRequest $vehicleRequest): JsonResponse
+    {
+        $user = Auth::user();
+        $isAllowed = $user && (
+            $user->hasRoleDirect(['Admin', 'admin', 'GA', 'ga']) ||
+            $user->isHrGaHead()
+        );
+
+        if (!$isAllowed) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Unauthorized. Hanya Admin atau GA yang dapat mereset status perjalanan.',
+            ], 403);
+        }
+
+        $validated = $httpRequest->validate([
+            'reason' => 'required|string|min:3|max:500',
+        ], [
+            'reason.required' => 'Alasan reset wajib diisi.',
+            'reason.min'      => 'Alasan reset minimal 3 karakter.',
+        ]);
+
+        $rawStatus = strtolower($vehicleRequest->status instanceof \BackedEnum ? $vehicleRequest->status->value : (string) $vehicleRequest->status);
+        if (in_array($rawStatus, ['completed', 'cancelled', 'rejected'], true)) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Permohonan yang sudah selesai, dibatalkan, atau ditolak tidak dapat direset.',
+            ], 422);
+        }
+
+        $hasStartedState = $rawStatus === RequestStatus::ON_GOING->value
+            || $vehicleRequest->start_km !== null
+            || $vehicleRequest->departure_start_km !== null
+            || $vehicleRequest->started_at !== null
+            || $vehicleRequest->security_checked_out_at !== null
+            || $vehicleRequest->departure_checked_out_at !== null;
+
+        if (!$hasStartedState) {
+            return response()->json([
+                'status'  => 'error',
+                'message' => 'Permohonan ini belum memiliki status berjalan atau KM Awal yang perlu direset.',
+            ], 422);
+        }
+
+        $oldValues = [
+            'status'                  => $rawStatus,
+            'start_km'                => $vehicleRequest->start_km,
+            'departure_start_km'      => $vehicleRequest->departure_start_km,
+            'started_at'              => optional($vehicleRequest->started_at)->toDateTimeString(),
+            'security_checked_out_at' => optional($vehicleRequest->security_checked_out_at)->toDateTimeString(),
+        ];
+
+        $updatedRequest = DB::transaction(function () use ($vehicleRequest, $user, $validated, $oldValues) {
+            $vehicleRequest->update([
+                'status'                   => RequestStatus::DRIVER_ASSIGNED,
+                'start_km'                 => null,
+                'departure_start_km'       => null,
+                'started_at'               => null,
+                'security_checked_out_at'  => null,
+                'security_checkout_by'     => null,
+                'security_checkout_notes'  => null,
+                'departure_checked_out_at' => null,
+                'departure_checkout_by'    => null,
+                'departure_checkout_notes' => null,
+            ]);
+
+            \App\Models\OperationalTrip::where('request_id', $vehicleRequest->id)
+                ->whereNotIn('status', ['completed', 'cancelled'])
+                ->update([
+                    'status'                  => 'scheduled',
+                    'start_km'                => null,
+                    'security_checked_out_at' => null,
+                ]);
+
+            // Release vehicle back to Available only if no other unfinished trip holds it
+            if ($vehicleRequest->vehicle_id) {
+                $otherActive = \App\Services\TripAvailabilityGuardService::getUnfinishedTripForVehicle(
+                    (int) $vehicleRequest->vehicle_id,
+                    (int) $vehicleRequest->id
+                );
+                if (!$otherActive) {
+                    \App\Models\Vehicle::where('id', $vehicleRequest->vehicle_id)
+                        ->where('status', 'In Use')
+                        ->update(['status' => 'Available']);
+                }
+            }
+
+            \App\Models\AuditLog::create([
+                'user_id'        => $user->id,
+                'auditable_id'   => $vehicleRequest->id,
+                'auditable_type' => VehicleRequest::class,
+                'action'         => 'reset_trip_start',
+                'old_values'     => $oldValues,
+                'new_values'     => [
+                    'status'   => RequestStatus::DRIVER_ASSIGNED->value,
+                    'start_km' => null,
+                    'reason'   => trim($validated['reason']),
+                ],
+            ]);
+
+            return $vehicleRequest->fresh([
+                'user', 'approvals.approver', 'operationalTrip.vehicle', 'operationalTrip.driver',
+                'operationalTrips.driver', 'operationalTrips.vehicle', 'assignments.driver',
+                'passengers.department', 'driver', 'vehicle', 'returnDriver', 'returnVehicle',
+                'itineraries.driver', 'itineraries.vehicle'
+            ]);
+        });
+
+        return response()->json([
+            'status'  => 'success',
+            'message' => 'Status permohonan berhasil direset ke Terjadwal dan KM Awal telah dibersihkan.',
+            'data'    => new RequestResource($updatedRequest),
+        ], 200);
+    }
 }
