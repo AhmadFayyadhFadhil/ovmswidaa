@@ -40,7 +40,23 @@ class AppServiceProvider extends ServiceProvider
                 return Limit::none();
             }
 
-            return Limit::perMinute(60)->by($request->user()?->id ?: $request->ip());
+            $user = $request->user() ?? $request->user('sanctum');
+
+            if ($user && method_exists($user, 'canBypassLoginThrottle') && $user->canBypassLoginThrottle()) {
+                return Limit::none();
+            }
+
+            $limit = $user ? 60 : 120;
+            $key = $user ? 'api:user:' . $user->id : 'api:ip:' . $request->ip();
+
+            return Limit::perMinute($limit)
+                ->by($key)
+                ->response(function (HttpRequest $req, array $headers) {
+                    return response()->json([
+                        'status'  => 'error',
+                        'message' => 'Terlalu banyak permintaan ke server. Silakan tunggu 1 menit lalu coba kembali.',
+                    ], 429, $headers);
+                });
         });
 
         // Dedicated login rate limiter: unlimited for VIP/Drivers/Kadep, 20/min per NIK+IP for general employees
