@@ -974,6 +974,55 @@ class RequestController extends Controller
                     \App\Services\DriverTaskQueueService::restorePendingDriverDuty($vehicleRequest->driver_id);
                 }
             }
+
+            // Sync pooled siblings (same pool_group_id & driver) when driver records end_km
+            if ($vehicleRequest->pool_group_id) {
+                $otherPooledReqs = VehicleRequest::where('pool_group_id', $vehicleRequest->pool_group_id)
+                    ->where('id', '!=', $vehicleRequest->id)
+                    ->whereNotIn('status', [RequestStatus::CANCELLED, RequestStatus::REJECTED])
+                    ->get();
+
+                foreach ($otherPooledReqs as $otherReq) {
+                    if ($otherReq->driver_id != $vehicleRequest->driver_id) {
+                        continue;
+                    }
+                    $otherStartKm = (int) ($otherReq->start_km ?? $vehicleRequest->start_km ?? 0);
+                    $otherTotalKm = $otherStartKm > 0 ? max(0, $endKm - $otherStartKm) : 0;
+                    $otherUpdates = [
+                        'end_km'   => $endKm,
+                        'total_km' => $otherTotalKm,
+                    ];
+                    if ($otherReq->start_km === null && $otherStartKm > 0) {
+                        $otherUpdates['start_km'] = $otherStartKm;
+                    }
+                    if ($isSecurityCheckedIn) {
+                        $otherUpdates['status'] = RequestStatus::COMPLETED;
+                        $otherUpdates['completed_at'] = $otherReq->completed_at ?? now();
+                        if (!$otherReq->security_checked_in_at) {
+                            $otherUpdates['security_checked_in_at'] = $vehicleRequest->security_checked_in_at ?? now();
+                            $otherUpdates['security_checkin_by'] = $vehicleRequest->security_checkin_by ?? $user->name;
+                            $otherUpdates['security_checkin_notes'] = $vehicleRequest->security_checkin_notes;
+                        }
+                    }
+                    $otherReq->update($otherUpdates);
+
+                    if (!$otherReq->is_external) {
+                        $otherTrips = \App\Models\OperationalTrip::where('request_id', $otherReq->id)->get();
+                        foreach ($otherTrips as $oTrip) {
+                            $oStartKm = (int) ($oTrip->start_km ?? $otherStartKm);
+                            $oTripUpdates = [
+                                'end_km'   => $endKm,
+                                'total_km' => $oStartKm > 0 ? max(0, $endKm - $oStartKm) : 0,
+                            ];
+                            if ($isSecurityCheckedIn) {
+                                $oTripUpdates['status'] = 'completed';
+                                $oTripUpdates['end_datetime'] = $oTrip->end_datetime ?? now();
+                            }
+                            $oTrip->update($oTripUpdates);
+                        }
+                    }
+                }
+            }
         });
 
         // Trigger trip completed email if completed
@@ -1450,6 +1499,51 @@ class RequestController extends Controller
                             $vData['odometer'] = $inputEndKm;
                         }
                         $vehicleRequest->vehicle->update($vData);
+                    }
+                }
+
+                // Sync pooled siblings (same pool_group_id & driver) when driver/admin completes trip
+                if ($vehicleRequest->pool_group_id) {
+                    $otherPooledReqs = VehicleRequest::where('pool_group_id', $vehicleRequest->pool_group_id)
+                        ->where('id', '!=', $vehicleRequest->id)
+                        ->whereNotIn('status', [RequestStatus::CANCELLED, RequestStatus::REJECTED])
+                        ->get();
+
+                    foreach ($otherPooledReqs as $otherReq) {
+                        if ($otherReq->driver_id != $vehicleRequest->driver_id) {
+                            continue;
+                        }
+                        $otherStartKm = (int) ($otherReq->start_km ?? $vehicleRequest->start_km ?? 0);
+                        $otherUpdates = [
+                            'status'       => RequestStatus::COMPLETED,
+                            'completed_at' => $otherReq->completed_at ?? now(),
+                        ];
+                        if ($inputEndKm !== null) {
+                            $otherUpdates['end_km'] = $inputEndKm;
+                            $otherUpdates['total_km'] = $otherStartKm > 0 ? max(0, $inputEndKm - $otherStartKm) : 0;
+                        }
+                        if (!$otherReq->security_checked_in_at) {
+                            $otherUpdates['security_checked_in_at'] = $updateData['security_checked_in_at'] ?? $vehicleRequest->security_checked_in_at ?? now();
+                            $otherUpdates['security_checkin_by'] = $updateData['security_checkin_by'] ?? $vehicleRequest->security_checkin_by ?? $user->name;
+                            $otherUpdates['security_checkin_notes'] = $updateData['security_checkin_notes'] ?? $vehicleRequest->security_checkin_notes;
+                        }
+                        $otherReq->update($otherUpdates);
+
+                        if (!$otherReq->is_external) {
+                            $otherTrips = \App\Models\OperationalTrip::where('request_id', $otherReq->id)->get();
+                            foreach ($otherTrips as $oTrip) {
+                                $oStartKm = (int) ($oTrip->start_km ?? $otherStartKm);
+                                $oTripUpdates = [
+                                    'status'       => 'completed',
+                                    'end_datetime' => $oTrip->end_datetime ?? now(),
+                                ];
+                                if ($inputEndKm !== null) {
+                                    $oTripUpdates['end_km'] = $inputEndKm;
+                                    $oTripUpdates['total_km'] = $oStartKm > 0 ? max(0, $inputEndKm - $oStartKm) : 0;
+                                }
+                                $oTrip->update($oTripUpdates);
+                            }
+                        }
                     }
                 }
             }
