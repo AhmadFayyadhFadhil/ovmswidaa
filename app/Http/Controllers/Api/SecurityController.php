@@ -639,6 +639,21 @@ class SecurityController extends Controller
                                     $otherReqData['start_km'] = $inputStartKm;
                                 }
                                 $otherReq->update($otherReqData);
+
+                                if (!$otherReq->is_external) {
+                                    $otherTripData = [
+                                        'status'                  => 'on_going',
+                                        'security_checked_out_at' => $scanTime,
+                                        'security_checkout_by'    => $validated['security_name'],
+                                        'security_checkout_notes' => $validated['notes'] ?? null,
+                                    ];
+                                    if ($inputStartKm !== null) {
+                                        $otherTripData['start_km'] = $inputStartKm;
+                                    }
+                                    \App\Models\OperationalTrip::where('request_id', $otherReq->id)
+                                        ->whereNotIn('status', ['completed', 'cancelled'])
+                                        ->update($otherTripData);
+                                }
                             }
                             $customMessage = 'Scan Checkout Rombongan Perjalanan Gabungan (' . ($otherPooledReqs->count() + 1) . ' permohonan) berhasil. Driver (' . ($vehicleRequest->driver?->name ?? 'Driver') . ') & Kendaraan berangkat.';
                         }
